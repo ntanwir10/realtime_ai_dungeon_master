@@ -1,60 +1,50 @@
-variable "DEFAULT_TAG" {
-    default = "realtime-ai-dungeon-master:latest"
+// Each image has its own tag: sharing one made the backend and frontend overwrite each other.
+variable "TAG" {
+  default = "latest"
 }
 
-// Special target for metadata
-target "docker-metadata-action" {
-    tags = ["${DEFAULT_TAG}"]
-}
-
-// Default target if none specified
+// Default: build both images into the local Docker image store
 group "default" {
-    targets = ["backend-local", "frontend-local"]
+  targets = ["backend-local", "frontend-local"]
+}
+
+// Multi-platform builds of both images
+group "all" {
+  targets = ["backend-all", "frontend-all"]
 }
 
 // Backend targets
 target "backend" {
-    inherits = ["docker-metadata-action"]
-    context = "./backend"
-    dockerfile = "Dockerfile"
-    target = "runner"
+  context    = "./backend"
+  dockerfile = "Dockerfile"
+  target     = "runner"
+  tags       = ["realtime-ai-dungeon-master-backend:${TAG}"]
 }
 
 target "backend-local" {
-    inherits = ["backend"]
-    output = ["type=docker"]
+  inherits = ["backend"]
+  output   = ["type=docker"]
 }
 
 target "backend-all" {
-    inherits = ["backend"]
-    platforms = [
-        "linux/amd64",
-        "linux/arm64"
-    ]
+  inherits  = ["backend"]
+  platforms = ["linux/amd64", "linux/arm64"]
 }
 
 // Frontend targets
 target "frontend" {
-    inherits = ["docker-metadata-action"]
-    context = "./frontend"
-    dockerfile = "Dockerfile"
-    target = "production"
+  context    = "./frontend"
+  dockerfile = "Dockerfile"
+  target     = "production"
+  tags       = ["realtime-ai-dungeon-master-frontend:${TAG}"]
 }
 
 target "frontend-local" {
-    inherits = ["frontend"]
-    output = ["type=docker"]
+  inherits = ["frontend"]
+  output   = ["type=docker"]
 }
 
 target "frontend-all" {
-    inherits = ["frontend"]
-    platforms = [
-        "linux/amd64",
-        "linux/arm64"
-    ]
-}
-
-// All services target
-target "all" {
-    inherits = ["backend-all", "frontend-all"]
+  inherits  = ["frontend"]
+  platforms = ["linux/amd64", "linux/arm64"]
 }

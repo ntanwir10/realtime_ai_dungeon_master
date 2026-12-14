@@ -18,12 +18,13 @@ import {
 } from "lucide-react";
 import StoryLog from "./StoryLog";
 import CommandInput from "./CommandInput";
-import { useToast } from "./ToastProvider";
+import { useToast } from "./useToast";
 import { LoadingSpinner } from "./LoadingSpinner";
 import { FadeInContainer } from "./AnimatedCard";
 import { setOwnerToken } from "../lib/utils";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
+// Empty = same origin (nginx in production, the Vite proxy in development)
+const API_URL = import.meta.env.VITE_API_URL || "";
 
 // Socket connection with retry logic
 let socket: Socket;
@@ -31,11 +32,9 @@ let socket: Socket;
 const createSocket = (): Socket => {
   // Keep retrying (backoff 1s up to socket.io's 5s cap) so players recover from a
   // backend restart without refreshing; the socket is created once per GameView.
-  return io(API_URL, {
-    reconnection: true,
-    reconnectionDelay: 1000,
-    timeout: 20000,
-  });
+  const options = { reconnection: true, reconnectionDelay: 1000, timeout: 20000 };
+  // io("") would build a broken "http://" URL, so omit the URL for same origin
+  return API_URL ? io(API_URL, options) : io(options);
 };
 
 interface GameUpdate {

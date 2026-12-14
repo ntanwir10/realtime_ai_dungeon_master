@@ -29,10 +29,9 @@ if ! command -v docker-compose &> /dev/null; then
     exit 1
 fi
 
-# Check environment variables
-if [ -z "$OPENAI_API_KEY" ]; then
-    echo -e "${YELLOW}⚠️  OPENAI_API_KEY is not set. Please set it before deployment.${NC}"
-    echo "export OPENAI_API_KEY=your_api_key_here"
+# The backend reads its settings, including the OpenAI key, from backend/.env.production
+if grep -qE '^OPENAI_API_KEY=(your_openai_api_key_here)?$' backend/.env.production; then
+    echo -e "${YELLOW}⚠️  Set OPENAI_API_KEY in backend/.env.production before deploying.${NC}"
     exit 1
 fi
 
@@ -62,8 +61,8 @@ else
     exit 1
 fi
 
-# Check Backend
-if curl -f http://localhost:3001/api/health > /dev/null 2>&1; then
+# Check Backend (only reachable through nginx in production)
+if curl -f http://localhost:5173/api/health > /dev/null 2>&1; then
     echo -e "${GREEN}✅ Backend is healthy${NC}"
 else
     echo -e "${RED}❌ Backend is not healthy${NC}"
@@ -71,7 +70,7 @@ else
 fi
 
 # Check Frontend
-if curl -f http://localhost:80 > /dev/null 2>&1; then
+if curl -f http://localhost:5173 > /dev/null 2>&1; then
     echo -e "${GREEN}✅ Frontend is healthy${NC}"
 else
     echo -e "${RED}❌ Frontend is not healthy${NC}"
@@ -79,9 +78,9 @@ else
 fi
 
 echo -e "${GREEN}🎉 Deployment completed successfully!${NC}"
-echo -e "${GREEN}📱 Frontend: http://localhost:80${NC}"
-echo -e "${GREEN}🔧 Backend API: http://localhost:3001${NC}"
-echo -e "${GREEN}📊 Health Check: http://localhost:3001/api/health${NC}"
+echo -e "${GREEN}📱 Frontend: http://localhost:5173${NC}"
+echo -e "${GREEN}🔧 Backend API (via nginx): http://localhost:5173/api${NC}"
+echo -e "${GREEN}📊 Health Check: http://localhost:5173/api/health${NC}"
 
 # Show logs
 echo -e "${YELLOW}📋 Recent logs:${NC}"

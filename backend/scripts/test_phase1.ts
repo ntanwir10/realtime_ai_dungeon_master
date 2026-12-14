@@ -1,4 +1,4 @@
-import { getClient, connection } from "../src/redisClient.js";
+import { getClient, connection, redisManager } from "../src/redisClient.js";
 
 async function testPhase1() {
   console.log("--- Starting Phase 1 Verification ---");
@@ -47,8 +47,10 @@ async function testPhase1() {
     console.log("✓ Test data cleaned up");
   } catch (error) {
     console.error("\nVerification script failed:", error);
+    process.exitCode = 1;
   } finally {
     console.log("\n--- Phase 1 Verification Complete ---");
+    await redisManager.disconnect();
   }
 }
 

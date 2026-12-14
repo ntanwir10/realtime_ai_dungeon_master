@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { ThemeToggle } from "./theme-toggle";
-import { useToast } from "./ToastProvider";
+import { useToast } from "./useToast";
 import { getOwnerTokens, setOwnerToken } from "../lib/utils";
 import {
   Sparkles,
@@ -45,7 +45,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
   const fetchSessions = async () => {
     setLoading(true);
     try {
-      const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:3001";
+      const apiUrl = import.meta.env.VITE_API_URL || "";
       const response = await fetch(`${apiUrl}/api/sessions`);
 
       if (!response.ok) {
@@ -67,7 +67,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
 
   const handleDeleteSession = async (sessionId: string) => {
     try {
-      const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:3001";
+      const apiUrl = import.meta.env.VITE_API_URL || "";
       const response = await fetch(`${apiUrl}/api/sessions/${sessionId}`, {
         method: "DELETE",
         headers: { "X-Owner-Token": ownerTokens[sessionId] ?? "" },

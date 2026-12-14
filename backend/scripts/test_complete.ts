@@ -1,4 +1,4 @@
-import { getClient, connection } from "../src/redisClient.js";
+import { getClient, connection, redisManager } from "../src/redisClient.js";
 import {
   createGameSession,
   logEvent,
@@ -100,8 +100,10 @@ async function testCompleteImplementation() {
     console.log("✅ Documentation: README and setup - COMPLETE");
   } catch (error) {
     console.error("\n❌ Test failed:", error);
+    process.exitCode = 1;
   } finally {
     console.log("\n=== Test Complete ===");
+    await redisManager.disconnect();
   }
 }
 

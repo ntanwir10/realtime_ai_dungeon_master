@@ -1,7 +1,7 @@
 import express, { Request, Response, NextFunction } from "express";
 import dotenv from "dotenv";
 import { createServer } from "http";
-import { Server } from "socket.io";
+import { Server, Socket } from "socket.io";
 import cors from "cors";
 import {
   generalLimiter,
@@ -69,6 +69,24 @@ const io = new Server(httpServer, {
 const port = process.env.PORT || 3001;
 const MAX_COMMAND_LENGTH = 500;
 const MAX_CONNECTIONS_PER_IP = 20;
+
+// Number of trusted proxies in front of the backend (1 behind the nginx container).
+// Only set it when every request really comes through those proxies: otherwise
+// clients can forge X-Forwarded-For and dodge the per-IP limits.
+const TRUST_PROXY_HOPS = Number(process.env.TRUST_PROXY) || 0;
+if (TRUST_PROXY_HOPS > 0) app.set("trust proxy", TRUST_PROXY_HOPS); // fixes req.ip for REST
+
+// Same rule for sockets, which `trust proxy` doesn't cover: the client is the address
+// our last trusted proxy appended to X-Forwarded-For.
+const socketIp = (socket: Socket): string => {
+  const forwarded = String(socket.handshake.headers["x-forwarded-for"] ?? "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return TRUST_PROXY_HOPS > 0 && forwarded.length >= TRUST_PROXY_HOPS
+    ? forwarded[forwarded.length - TRUST_PROXY_HOPS]
+    : socket.handshake.address;
+};
 
 // Per-instance state: sockets and their rooms live on this process anyway
 const connectionsPerIp = new Map<string, number>();
@@ -399,7 +417,7 @@ async function startServer() {
 
     // Cap concurrent sockets per client IP
     io.use((socket, next) => {
-      const ip = socket.handshake.address;
+      const ip = socketIp(socket);
       const open = connectionsPerIp.get(ip) ?? 0;
       if (open >= MAX_CONNECTIONS_PER_IP) {
         return next(new Error("Too many connections from your address"));
@@ -544,7 +562,7 @@ async function startServer() {
             `🎯 Received command from ${socket.id} in session ${sessionId}: ${command}`
           );
 
-          if (!(await allowCommand(socket.handshake.address))) {
+          if (!(await allowCommand(socketIp(socket)))) {
             socket.emit("game:error", {
               message: `You're sending commands too quickly (max ${COMMANDS_PER_MINUTE} per minute). Please wait a moment.`,
               code: "RATE_LIMITED",

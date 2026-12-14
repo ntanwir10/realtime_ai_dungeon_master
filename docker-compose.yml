@@ -1,6 +1,7 @@
 services:
   redis:
-    image: redislabs/rejson:latest
+    # Redis 8 includes the JSON module the lore store needs
+    image: redis:8.2.12-bookworm
     ports:
       - "6379:6379"
     volumes:
@@ -27,10 +28,9 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+    # nginx in this container proxies /api and /socket.io to the backend
     ports:
       - "5173:5173"
-    environment:
-      - VITE_API_URL=http://localhost:3001
     depends_on:
       - backend
     restart: unless-stopped
