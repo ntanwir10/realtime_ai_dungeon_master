@@ -17,8 +17,10 @@ import {
 } from "./utils/errorHandler.js";
 import {
   createGameSession,
-  logEvent,
   getAIResponse,
+  sessionExists,
+  getSessionHistory,
+  clearAllPlayers,
   setupSessionSubscriber,
   getActiveSessions,
   getSessionDetails,
@@ -59,6 +61,7 @@ const io = new Server(httpServer, {
 });
 
 const port = process.env.PORT || 3001;
+const MAX_COMMAND_LENGTH = 500;
 
 // CORS middleware
 app.use(
@@ -117,6 +120,9 @@ async function startServer() {
     // Ensure Redis connection is established before starting the server
     await redisConnection;
     console.log("✅ Redis client connected successfully.");
+
+    // No sockets survive a restart, so any players left in Redis are stale
+    await clearAllPlayers();
 
     // Initialize lore system
     try {
@@ -220,6 +226,13 @@ async function startServer() {
               message: "Session not found",
             });
           }
+
+          // Tell players still inside, then drop them from the room
+          io.to(sessionId).emit("game:session_deleted", {
+            sessionId,
+            timestamp: Date.now(),
+          });
+          io.in(sessionId).socketsLeave(sessionId);
 
           res.json({
             success: true,
@@ -361,7 +374,7 @@ async function startServer() {
 
       socket.on("game:join", async (data: { sessionId: string }) => {
         try {
-          if (!data.sessionId) {
+          if (typeof data?.sessionId !== "string" || !data.sessionId) {
             socket.emit("game:error", {
               message: "Session ID is required",
               timestamp: Date.now(),
@@ -378,9 +391,22 @@ async function startServer() {
           if (!joined) {
             socket.emit("game:error", {
               message: "Session not found or inactive",
+              code: "SESSION_NOT_FOUND",
               timestamp: Date.now(),
             });
             return;
+          }
+
+          // Switching sessions: leave the previous room and players set
+          const previous = socket.data.sessionId;
+          if (previous && previous !== data.sessionId) {
+            socket.leave(previous);
+            await leaveSession(previous, socket.id);
+            socket.to(previous).emit("game:player_left", {
+              playerId: socket.id,
+              sessionId: previous,
+              timestamp: Date.now(),
+            });
           }
 
           socket.join(data.sessionId);
@@ -401,15 +427,18 @@ async function startServer() {
           socket.emit("game:joined", {
             sessionId: data.sessionId,
             playerId: socket.id,
+            history: await getSessionHistory(data.sessionId),
             timestamp: Date.now(),
           });
 
-          // Notify other players in the session
-          socket.to(data.sessionId).emit("game:player_joined", {
-            playerId: socket.id,
-            sessionId: data.sessionId,
-            timestamp: Date.now(),
-          });
+          // Notify other players in the session (not on a repeat join)
+          if (previous !== data.sessionId) {
+            socket.to(data.sessionId).emit("game:player_joined", {
+              playerId: socket.id,
+              sessionId: data.sessionId,
+              timestamp: Date.now(),
+            });
+          }
         } catch (error) {
           console.error("❌ Error in game:join:", error);
           socket.emit("game:error", {
@@ -430,26 +459,41 @@ async function startServer() {
             return;
           }
 
-          if (!data.command || data.command.trim().length === 0) {
+          const command =
+            typeof data?.command === "string" ? data.command.trim() : "";
+          if (!command) {
             socket.emit("game:error", {
               message: "Command cannot be empty",
               timestamp: Date.now(),
             });
             return;
           }
+          if (command.length > MAX_COMMAND_LENGTH) {
+            socket.emit("game:error", {
+              message: `Command is too long (max ${MAX_COMMAND_LENGTH} characters)`,
+              timestamp: Date.now(),
+            });
+            return;
+          }
+
+          // The session may have been deleted or expired since joining
+          if (!(await sessionExists(sessionId))) {
+            socket.leave(sessionId);
+            socket.data.sessionId = undefined;
+            socket.emit("game:error", {
+              message: "This session no longer exists",
+              code: "SESSION_NOT_FOUND",
+              timestamp: Date.now(),
+            });
+            return;
+          }
 
           console.log(
-            `🎯 Received command from ${socket.id} in session ${sessionId}: ${data.command}`
+            `🎯 Received command from ${socket.id} in session ${sessionId}: ${command}`
           );
 
-          // Log the command event
-          await logEvent(sessionId, socket.id, {
-            action: "command",
-            target: data.command,
-          });
-
-          // Get AI response
-          await getAIResponse(sessionId, data.command);
+          // Logs the turn, broadcasts it, and gets the AI response
+          await getAIResponse(sessionId, socket.id, command);
           // The narrative will be broadcast via pub/sub
         } catch (error) {
           console.error("❌ Error processing command:", error);

@@ -28,6 +28,7 @@ function CommandInput({ onCommand, disabled = false }: CommandInputProps) {
           onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCommand(e.target.value)}
           placeholder="What do you do? (e.g., 'explore the cave', 'talk to the merchant')"
           disabled={disabled}
+          maxLength={500}
           className="flex-1"
         />
         <Button type="submit" disabled={disabled || !command.trim()}>

@@ -72,7 +72,7 @@ async function testCompleteImplementation() {
       process.env.OPENAI_API_KEY !== "your_openai_api_key_here"
     ) {
       try {
-        const narrative = await getAIResponse(sessionId, "look around");
+        const narrative = await getAIResponse(sessionId, "player1", "look around");
         console.log(`✓ AI response received: ${narrative.substring(0, 50)}...`);
       } catch (error) {
         console.log(`⚠ AI test skipped: ${(error as Error).message}`);

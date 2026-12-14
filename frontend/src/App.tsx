@@ -1,5 +1,5 @@
 import "./App.css";
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { ThemeProvider } from "./components/theme-provider";
 import { ToastProvider } from "./components/ToastProvider";
 import GameView from "./components/GameView";
@@ -7,17 +7,16 @@ import LandingPage from "./components/LandingPage";
 import ErrorBoundary from "./components/ErrorBoundary";
 
 function App() {
-  const [currentSession, setCurrentSession] = useState<string | null>(null);
+  // The URL is the one source of truth: a shared link or a refresh opens that session.
+  // "new" means GameView should create a session.
+  const [currentSession, setCurrentSession] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("session")
+  );
 
-  const handleJoinSession = (sessionId: string) => {
-    setCurrentSession(sessionId);
-    window.history.replaceState({}, "", `?session=${sessionId}`);
-  };
-
-  const handleCreateSession = () => {
-    // This will be handled by GameView when it mounts
-    setCurrentSession("new");
-  };
+  const handleExit = useCallback(() => {
+    window.history.replaceState({}, "", "/");
+    setCurrentSession(null);
+  }, []);
 
   return (
     <ThemeProvider>
@@ -26,11 +25,15 @@ function App() {
           <div className="App">
             {!currentSession ? (
               <LandingPage
-                onJoinSession={handleJoinSession}
-                onCreateSession={handleCreateSession}
+                onJoinSession={setCurrentSession}
+                onCreateSession={() => setCurrentSession("new")}
               />
             ) : (
-              <GameView />
+              <GameView
+                key={currentSession}
+                sessionId={currentSession}
+                onExit={handleExit}
+              />
             )}
           </div>
         </ErrorBoundary>

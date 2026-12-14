@@ -72,11 +72,6 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
 
       if (response.ok) {
         showSuccess("Session deleted successfully");
-        // Remove from localStorage if it was the current session
-        const currentSession = localStorage.getItem("ai-dungeon-session-id");
-        if (currentSession === sessionId) {
-          localStorage.removeItem("ai-dungeon-session-id");
-        }
         // Refresh the sessions list
         fetchSessions();
       } else {

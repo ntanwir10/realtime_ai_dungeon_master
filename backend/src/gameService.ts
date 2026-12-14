@@ -87,6 +87,61 @@ async function retryOperation<T>(
   throw lastError!;
 }
 
+// Sessions expire after this long without activity.
+const SESSION_TTL_SECONDS = 24 * 60 * 60;
+// Turns of history sent to the AI (one player command + one DM reply each).
+const HISTORY_TURNS = 10;
+
+const playerLabel = (playerId: string) =>
+  playerId === "DM" ? "DM" : `Player ${playerId.slice(0, 4)}`;
+
+export async function sessionExists(sessionId: string): Promise<boolean> {
+  return (await getClient().hExists(`game:${sessionId}:state`, "status")) === 1;
+}
+
+// Marks activity and pushes back expiry; only call for sessions that exist.
+async function touchSession(sessionId: string): Promise<void> {
+  await getClient()
+    .multi()
+    .hSet(`game:${sessionId}:state`, "last_activity", String(Date.now()))
+    .expire(`game:${sessionId}:state`, SESSION_TTL_SECONDS)
+    .expire(`game:${sessionId}:events`, SESSION_TTL_SECONDS)
+    .expire(`game:${sessionId}:players`, SESSION_TTL_SECONDS)
+    .exec();
+}
+
+export async function getSessionHistory(
+  sessionId: string,
+  count = 50
+): Promise<
+  Array<{ playerId: string; action: string; text: string; timestamp: number }>
+> {
+  const entries = await getClient().xRevRange(
+    `game:${sessionId}:events`,
+    "+",
+    "-",
+    { COUNT: count }
+  );
+  return entries.reverse().map((entry: any) => {
+    let event: { action?: string; target?: string } = {};
+    try {
+      event = JSON.parse(entry.message.event || "{}");
+    } catch {}
+    return {
+      playerId: entry.message.playerId,
+      action: event.action || "unknown",
+      text: event.target || "",
+      timestamp: Number(entry.message.timestamp),
+    };
+  });
+}
+
+// shortcut: assumes a single backend instance (no sockets survive a restart); with several instances, track players per instance
+export async function clearAllPlayers(): Promise<void> {
+  const keys = await getClient().keys("game:*:players");
+  if (keys.length > 0) await getClient().del(keys);
+}
+
 export async function createGameSession(): Promise<string> {
   try {
     const sessionId = nanoid(10);
@@ -94,11 +149,15 @@ export async function createGameSession(): Promise<string> {
 
     await retryOperation(
       () =>
-        getClient().hSet(key, {
-          status: "active",
-          created_at: String(Date.now()),
-          last_activity: String(Date.now()),
-        }),
+        getClient()
+          .multi()
+          .hSet(key, {
+            status: "active",
+            created_at: String(Date.now()),
+            last_activity: String(Date.now()),
+          })
+          .expire(key, SESSION_TTL_SECONDS)
+          .exec(),
       "Create game session"
     );
 
@@ -125,11 +184,15 @@ export async function logEvent(
 
     await retryOperation(
       () =>
-        getClient().xAdd(key, "*", {
-          playerId,
-          event: JSON.stringify(validatedEvent),
-          timestamp: String(Date.now()),
-        }),
+        getClient()
+          .multi()
+          .xAdd(key, "*", {
+            playerId,
+            event: JSON.stringify(validatedEvent),
+            timestamp: String(Date.now()),
+          })
+          .expire(key, SESSION_TTL_SECONDS)
+          .exec(),
       "Log event"
     );
 
@@ -149,34 +212,35 @@ export async function logEvent(
 
 export async function getAIResponse(
   sessionId: string,
+  playerId: string,
   command: string
 ): Promise<string> {
+  const publish = (data: object) =>
+    getClient().publish(
+      `game:${sessionId}:updates`,
+      JSON.stringify({ ...data, playerId, command, timestamp: Date.now() })
+    );
+
   try {
-    const historyKey = `game:${sessionId}:events`;
     const stateKey = `game:${sessionId}:state`;
 
-    // Get game state and history with retry
+    // Read history before logging this command so the prompt doesn't repeat it
     const [history, state] = await Promise.all([
       retryOperation(
-        () => getClient().xRange(historyKey, "-", "+"),
-        // XRANGE is used to get the history of the game. Creates the Redis Stream key for the session
+        () => getSessionHistory(sessionId, HISTORY_TURNS * 2),
         "Get game history"
       ),
       retryOperation(() => getClient().hGetAll(stateKey), "Get game state"),
-      // HGETALL is used to get the state of the game. Creates the Redis Hash key for the session
     ]);
 
-    // Build a more robust prompt
+    await logEvent(sessionId, playerId, { action: "command", target: command });
+    await touchSession(sessionId);
+    // Everyone in the session sees who acted before the DM answers
+    await publish({ type: "command" });
+
     const gameState = state || {};
     const storyHistory = history
-      .map((entry: any) => {
-        try {
-          const eventData = JSON.parse(entry.message.event || "{}");
-          return eventData.action || "Unknown action";
-        } catch {
-          return "Unknown action";
-        }
-      })
+      .map((entry) => `${playerLabel(entry.playerId)}: ${entry.text}`)
       .join("\n");
 
     // Get contextual lore for enhanced AI responses
@@ -192,7 +256,7 @@ Current game state: ${JSON.stringify(gameState, null, 2)}
 Story so far:
 ${storyHistory || "This is the beginning of the adventure."}
 
-A player issues the following command: "${command}"
+${playerLabel(playerId)} now does: "${command}"
 
 ${loreContext}
 
@@ -202,15 +266,7 @@ Describe what happens next in a vivid, engaging way. Keep your response under 20
     if (!openai) {
       const fallbackResponse =
         "The AI is currently unavailable. Please try again later.";
-      await getClient().publish(
-        `game:${sessionId}:updates`,
-        JSON.stringify({
-          type: "narrative",
-          narrative: fallbackResponse,
-          timestamp: Date.now(),
-          error: true,
-        })
-      );
+      await publish({ type: "narrative", narrative: fallbackResponse, error: true });
       return fallbackResponse;
     }
 
@@ -224,17 +280,13 @@ Describe what happens next in a vivid, engaging way. Keep your response under 20
     const narrative =
       response.choices[0].message.content?.trim() || "The world is silent.";
 
-    // Publish the narrative with retry
+    // Store the DM's reply so later turns and late joiners see it
+    // (skip if the session was deleted while the AI was answering)
+    if (await sessionExists(sessionId)) {
+      await logEvent(sessionId, "DM", { action: "narrative", target: narrative });
+    }
     await retryOperation(
-      () =>
-        getClient().publish(
-          `game:${sessionId}:updates`,
-          JSON.stringify({
-            type: "narrative",
-            narrative,
-            timestamp: Date.now(),
-          })
-        ),
+      () => publish({ type: "narrative", narrative }),
       "Publish narrative"
     );
 
@@ -264,15 +316,7 @@ Describe what happens next in a vivid, engaging way. Keep your response under 20
 
     try {
       // Still try to publish the fallback response
-      await getClient().publish(
-        `game:${sessionId}:updates`,
-        JSON.stringify({
-          type: "narrative",
-          narrative: fallbackResponse,
-          timestamp: Date.now(),
-          error: true,
-        })
-      );
+      await publish({ type: "narrative", narrative: fallbackResponse, error: true });
     } catch (publishError) {
       console.error("❌ Failed to publish fallback response:", publishError);
     }
@@ -420,13 +464,7 @@ export async function joinSession(
 
     // Add player to session
     await client.sAdd(`game:${sessionId}:players`, playerId);
-
-    // Update last activity
-    await client.hSet(
-      `game:${sessionId}:state`,
-      "last_activity",
-      String(Date.now())
-    );
+    await touchSession(sessionId);
 
     console.log(`✅ Player ${playerId} joined session ${sessionId}`);
     return true;
@@ -444,12 +482,8 @@ export async function leaveSession(
     const client = getClient();
     await client.sRem(`game:${sessionId}:players`, playerId);
 
-    // Update last activity
-    await client.hSet(
-      `game:${sessionId}:state`,
-      "last_activity",
-      String(Date.now())
-    );
+    // Don't recreate the state hash of a session that was deleted
+    if (await sessionExists(sessionId)) await touchSession(sessionId);
 
     console.log(`✅ Player ${playerId} left session ${sessionId}`);
   } catch (error) {
