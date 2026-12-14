@@ -1,0 +1,8 @@
+# Host builds: the image installs its own Linux node_modules and builds dist itself
+node_modules
+dist
+*.log
+
+# Local-only env overrides (VITE_ values are public anyway, since they end up in the bundle)
+.env.local
+.env.*.local

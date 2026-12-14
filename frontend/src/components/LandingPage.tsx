@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { ThemeToggle } from "./theme-toggle";
 import { useToast } from "./ToastProvider";
+import { getOwnerTokens, setOwnerToken } from "../lib/utils";
 import {
   Sparkles,
   ArrowRight,
@@ -34,7 +35,8 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
   >([]);
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
-  const { showSuccess } = useToast();
+  const { showSuccess, showError } = useToast();
+  const ownerTokens = getOwnerTokens();
 
   const handleJoinSession = (sessionId: string) => {
     onJoinSession(sessionId);
@@ -68,18 +70,21 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
       const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:3001";
       const response = await fetch(`${apiUrl}/api/sessions/${sessionId}`, {
         method: "DELETE",
+        headers: { "X-Owner-Token": ownerTokens[sessionId] ?? "" },
       });
 
       if (response.ok) {
+        setOwnerToken(sessionId, null);
         showSuccess("Session deleted successfully");
         // Refresh the sessions list
         fetchSessions();
       } else {
-        const data = await response.json();
-        console.error(data.message || "Failed to delete session");
+        const data = await response.json().catch(() => ({}));
+        showError(data.message || "Failed to delete session");
       }
     } catch (error) {
       console.error("❌ Error deleting session:", error);
+      showError("Failed to delete session");
     }
   };
 
@@ -319,7 +324,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                           >
                             Join
                           </Button>
-                          {handleDeleteSession && (
+                          {ownerTokens[session.sessionId] && (
                             <Button
                               size="sm"
                               variant="destructive"

@@ -21,6 +21,7 @@ import CommandInput from "./CommandInput";
 import { useToast } from "./ToastProvider";
 import { LoadingSpinner } from "./LoadingSpinner";
 import { FadeInContainer } from "./AnimatedCard";
+import { setOwnerToken } from "../lib/utils";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
 
@@ -151,14 +152,16 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
         timestamp: number;
         error?: boolean;
       }) => {
+        // The server runs one AI call per session at a time, so anyone's command
+        // makes everyone wait, and any DM reply ends the wait
         if (data.type === "command" && data.command) {
           append(
             toEntry(data.playerId || "", "command", data.command, data.timestamp)
           );
+          setIsLoading(true);
         } else if (data.type === "narrative" && data.narrative) {
           append(toEntry("DM", "narrative", data.narrative, data.timestamp));
-          // Only the reply to our own command ends our "AI is thinking" state
-          if (data.playerId === socket.id) setIsLoading(false);
+          setIsLoading(false);
 
           if (data.error) {
             showWarning("AI response may be incomplete due to an error");
@@ -237,6 +240,8 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
         if (!response.ok || !data.success) {
           throw new Error(data.message || `Server error: ${response.status}`);
         }
+        // Save even if this effect was cancelled: the session exists on the server either way
+        setOwnerToken(data.sessionId, data.ownerToken);
         if (!cancelled) {
           setSessionId(data.sessionId);
           showSuccess("Game session created successfully");

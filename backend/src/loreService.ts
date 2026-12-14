@@ -6,7 +6,8 @@ let openai: OpenAI | null = null;
 try {
   const apiKey = process.env.OPENAI_API_KEY;
   if (apiKey) {
-    openai = new OpenAI({ apiKey });
+    // Embeddings run inside a player's turn, so don't let them hang (SDK default is 10 min)
+    openai = new OpenAI({ apiKey, timeout: 15_000, maxRetries: 1 });
     console.log("✅ OpenAI initialized for lore embeddings");
   }
 } catch (error) {

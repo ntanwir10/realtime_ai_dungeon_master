@@ -22,7 +22,7 @@ async function testCompleteImplementation() {
 
     // Test Phase 2: Game session creation and event logging
     console.log("\n--- Phase 2: Game Session Management ---");
-    const sessionId = await createGameSession();
+    const { sessionId } = await createGameSession();
     console.log(`✓ Created game session: ${sessionId}`);
 
     await logEvent(sessionId, "player1", {

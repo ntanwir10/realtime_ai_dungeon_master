@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { getClient, getSubscriber } from "./redisClient.js";
 import { nanoid } from "nanoid";
+import { timingSafeEqual } from "crypto";
 import OpenAI from "openai";
 import { getContextualLore, initializeDefaultLore } from "./loreService.js";
 
@@ -34,7 +35,8 @@ try {
       "⚠️ OpenAI API key not configured - AI features will be disabled"
     );
   } else {
-    openai = new OpenAI({ apiKey });
+    // The SDK default is a 10 min timeout with 2 retries; a session is locked while the DM answers
+    openai = new OpenAI({ apiKey, timeout: 30_000, maxRetries: 1 });
     console.log("✅ OpenAI initialized successfully");
   }
 } catch (error) {
@@ -95,6 +97,21 @@ const HISTORY_TURNS = 10;
 const playerLabel = (playerId: string) =>
   playerId === "DM" ? "DM" : `Player ${playerId.slice(0, 4)}`;
 
+// Constant-time string compare for secrets
+export const safeEqual = (a: string, b: string): boolean => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+
+export async function isSessionOwner(
+  sessionId: string,
+  token: string
+): Promise<boolean> {
+  const owner = await getClient().hGet(`game:${sessionId}:state`, "owner_token");
+  return !!owner && !!token && safeEqual(owner, token);
+}
+
 export async function sessionExists(sessionId: string): Promise<boolean> {
   return (await getClient().hExists(`game:${sessionId}:state`, "status")) === 1;
 }
@@ -142,9 +159,14 @@ export async function clearAllPlayers(): Promise<void> {
   if (keys.length > 0) await getClient().del(keys);
 }
 
-export async function createGameSession(): Promise<string> {
+// Returns a secret owner token; only its holder may delete the session
+export async function createGameSession(): Promise<{
+  sessionId: string;
+  ownerToken: string;
+}> {
   try {
     const sessionId = nanoid(10);
+    const ownerToken = nanoid(32);
     const key = `game:${sessionId}:state`;
 
     await retryOperation(
@@ -155,6 +177,7 @@ export async function createGameSession(): Promise<string> {
             status: "active",
             created_at: String(Date.now()),
             last_activity: String(Date.now()),
+            owner_token: ownerToken,
           })
           .expire(key, SESSION_TTL_SECONDS)
           .exec(),
@@ -162,7 +185,7 @@ export async function createGameSession(): Promise<string> {
     );
 
     console.log(`✅ Created game session: ${sessionId}`);
-    return sessionId;
+    return { sessionId, ownerToken };
   } catch (error) {
     console.error("❌ Failed to create game session:", error);
     throw new Error(
@@ -238,7 +261,8 @@ export async function getAIResponse(
     // Everyone in the session sees who acted before the DM answers
     await publish({ type: "command" });
 
-    const gameState = state || {};
+    // Never send the owner token to the AI: it could repeat it to every player
+    const { owner_token: _ownerToken, ...gameState } = state || {};
     const storyHistory = history
       .map((entry) => `${playerLabel(entry.playerId)}: ${entry.text}`)
       .join("\n");
@@ -278,7 +302,9 @@ Describe what happens next in a vivid, engaging way. Keep your response under 20
     });
 
     const narrative =
-      response.choices[0].message.content?.trim() || "The world is silent.";
+      // The model sometimes copies the "DM:" label used in the history lines
+      response.choices[0].message.content?.trim().replace(/^DM:\s*/i, "") ||
+      "The world is silent.";
 
     // Store the DM's reply so later turns and late joiners see it
     // (skip if the session was deleted while the AI was answering)

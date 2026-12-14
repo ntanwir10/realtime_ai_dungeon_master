@@ -5,10 +5,10 @@ import { Server } from "socket.io";
 import cors from "cors";
 import {
   generalLimiter,
-  gameCommandLimiter,
   sessionCreationLimiter,
   loreLimiter,
-  socketRateLimiter,
+  allowCommand,
+  COMMANDS_PER_MINUTE,
 } from "./utils/rateLimiter.js";
 import {
   errorHandler,
@@ -19,6 +19,8 @@ import {
   createGameSession,
   getAIResponse,
   sessionExists,
+  isSessionOwner,
+  safeEqual,
   getSessionHistory,
   clearAllPlayers,
   setupSessionSubscriber,
@@ -62,6 +64,11 @@ const io = new Server(httpServer, {
 
 const port = process.env.PORT || 3001;
 const MAX_COMMAND_LENGTH = 500;
+const MAX_CONNECTIONS_PER_IP = 20;
+
+// Per-instance state: sockets and their rooms live on this process anyway
+const connectionsPerIp = new Map<string, number>();
+const busySessions = new Set<string>(); // sessions with an AI call in flight
 
 // CORS middleware
 app.use(
@@ -154,11 +161,12 @@ async function startServer() {
       sessionCreationLimiter,
       asyncHandler(async (req: Request, res: Response) => {
         console.log("🎮 Creating new game session...");
-        const sessionId = await createGameSession();
+        const { sessionId, ownerToken } = await createGameSession();
         console.log(`✅ Created new game session: ${sessionId}`);
         res.status(201).json({
           success: true,
           sessionId,
+          ownerToken, // secret: the creator sends it back to delete the session
           message: "Game session created successfully",
         });
       })
@@ -218,8 +226,22 @@ async function startServer() {
       async (req: Request, res: Response) => {
         try {
           const { sessionId } = req.params;
-          const deleted = await deleteSession(sessionId);
+          if (!(await sessionExists(sessionId))) {
+            return res.status(404).json({
+              success: false,
+              message: "Session not found",
+            });
+          }
 
+          // Session ids are public (listed on the menu), so deleting needs the creator's token
+          if (!(await isSessionOwner(sessionId, req.get("X-Owner-Token") || ""))) {
+            return res.status(403).json({
+              success: false,
+              message: "Only the session's creator can delete it",
+            });
+          }
+
+          const deleted = await deleteSession(sessionId);
           if (!deleted) {
             return res.status(404).json({
               success: false,
@@ -303,6 +325,20 @@ async function startServer() {
       "/api/lore",
       loreLimiter,
       asyncHandler(async (req: Request, res: Response) => {
+        // Lore is injected into every session's AI prompt, so only an admin may add it
+        const adminToken = process.env.ADMIN_TOKEN;
+        if (
+          !adminToken ||
+          !safeEqual(req.get("Authorization") || "", `Bearer ${adminToken}`)
+        ) {
+          return res.status(403).json({
+            success: false,
+            message: adminToken
+              ? "Admin token required"
+              : "Lore editing is disabled (set ADMIN_TOKEN to enable it)",
+          });
+        }
+
         const { type, title, content, tags } = req.body;
 
         if (!type || !title || !content) {
@@ -352,20 +388,27 @@ async function startServer() {
       }
     });
 
+    // Cap concurrent sockets per client IP
+    io.use((socket, next) => {
+      const ip = socket.handshake.address;
+      const open = connectionsPerIp.get(ip) ?? 0;
+      if (open >= MAX_CONNECTIONS_PER_IP) {
+        return next(new Error("Too many connections from your address"));
+      }
+      connectionsPerIp.set(ip, open + 1);
+      socket.on("disconnect", () => {
+        const left = (connectionsPerIp.get(ip) ?? 1) - 1;
+        if (left > 0) connectionsPerIp.set(ip, left);
+        else connectionsPerIp.delete(ip);
+      });
+      next();
+    });
+
     // Socket.io connection handling with comprehensive error handling
     io.on("connection", (socket) => {
       console.log(
         `🔌 Socket connected: ${socket.id} (not yet joined any session)`
       );
-
-      // Apply rate limiting to socket
-      const socketLimiter = socketRateLimiter(50, 60000); // 50 events per minute
-      socketLimiter(socket, (err?: Error) => {
-        if (err) {
-          socketErrorHandler(socket, err);
-          return;
-        }
-      });
 
       // Handle connection errors
       socket.on("connect_error", (error) => {
@@ -492,8 +535,32 @@ async function startServer() {
             `🎯 Received command from ${socket.id} in session ${sessionId}: ${command}`
           );
 
+          if (!(await allowCommand(socket.handshake.address))) {
+            socket.emit("game:error", {
+              message: `You're sending commands too quickly (max ${COMMANDS_PER_MINUTE} per minute). Please wait a moment.`,
+              code: "RATE_LIMITED",
+              timestamp: Date.now(),
+            });
+            return;
+          }
+
+          // One AI call at a time per session keeps the story in order and caps spend
+          if (busySessions.has(sessionId)) {
+            socket.emit("game:error", {
+              message: "The DM is still answering the last action. Try again in a moment.",
+              code: "DM_BUSY",
+              timestamp: Date.now(),
+            });
+            return;
+          }
+          busySessions.add(sessionId);
+
           // Logs the turn, broadcasts it, and gets the AI response
-          await getAIResponse(sessionId, socket.id, command);
+          try {
+            await getAIResponse(sessionId, socket.id, command);
+          } finally {
+            busySessions.delete(sessionId);
+          }
           // The narrative will be broadcast via pub/sub
         } catch (error) {
           console.error("❌ Error processing command:", error);
