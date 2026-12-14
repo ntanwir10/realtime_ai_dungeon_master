@@ -32,7 +32,11 @@ import {
   cleanupAllSubscribers,
 } from "./gameService.js";
 import { initializeDefaultLore } from "./loreService.js";
-import { connection as redisConnection } from "./redisClient.js";
+import {
+  connection as redisConnection,
+  getClient,
+  getSubscriber,
+} from "./redisClient.js";
 import { validateEnvironment } from "./utils/envValidation.js";
 
 dotenv.config();
@@ -107,16 +111,6 @@ app.get("/", (req: Request, res: Response) => {
       game: "/api/game",
       lore: "/api/lore",
     },
-  });
-});
-
-// Error handling middleware
-app.use((error: Error, req: Request, res: Response, next: NextFunction) => {
-  console.error("❌ Express error:", error);
-  res.status(500).json({
-    success: false,
-    message: "Internal server error",
-    error: process.env.NODE_ENV === "development" ? error.message : undefined,
   });
 });
 
@@ -281,12 +275,14 @@ async function startServer() {
       asyncHandler(async (req: Request, res: Response) => {
         const { type } = req.query;
         const { getLoreByType } = await import("./loreService.js");
+        // Embeddings are 1536 floats each and only used server-side
+        const withoutEmbedding = ({ embedding: _embedding, ...rest }: any) => rest;
 
         if (type && typeof type === "string") {
           const lore = await getLoreByType(type);
           res.json({
             success: true,
-            lore,
+            lore: lore.map(withoutEmbedding),
             type,
           });
         } else {
@@ -315,7 +311,7 @@ async function startServer() {
 
           res.json({
             success: true,
-            lore: allLore,
+            lore: allLore.map(withoutEmbedding),
           });
         }
       })
@@ -362,16 +358,29 @@ async function startServer() {
     // Enhanced health check endpoint
     app.get("/api/health", async (req: Request, res: Response) => {
       try {
-        // Check Redis connection
-        const redisStatus = await redisConnection
-          .then(() => "connected")
-          .catch(() => "disconnected");
+        // A real round trip: the startup connection promise stays resolved even if Redis goes down later
+        let timer: NodeJS.Timeout | undefined;
+        const redisStatus = await Promise.race([
+          (async () => {
+            await getClient().ping();
+            return "connected";
+          })(),
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve("disconnected"), 2000);
+          }),
+        ])
+          .catch(() => "disconnected")
+          .finally(() => clearTimeout(timer));
+        // Narratives reach players through the subscriber, so it must be up too
+        const subscriberReady = getSubscriber().isReady;
+        const healthy = redisStatus === "connected" && subscriberReady;
 
-        res.status(200).json({
-          status: "healthy",
+        res.status(healthy ? 200 : 503).json({
+          status: healthy ? "healthy" : "unhealthy",
           timestamp: new Date().toISOString(),
           uptime: process.uptime(),
           redis: redisStatus,
+          redisSubscriber: subscriberReady ? "connected" : "reconnecting",
           environment: process.env.NODE_ENV || "development",
           version: process.env.npm_package_version || "1.0.0",
         });

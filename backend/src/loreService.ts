@@ -288,22 +288,29 @@ export async function initializeDefaultLore(): Promise<void> {
         !key.includes(":tag:")
     );
 
-    if (loreKeys.length > 0) {
-      console.log("✅ Lore already initialized, skipping...");
-      return;
+    // Create only the defaults that are missing, so a first run that failed part-way
+    // (e.g. an OpenAI error) is completed on the next start instead of skipped forever
+    const existingTitles = new Set<string>();
+    for (const key of loreKeys) {
+      const lore = (await client.json.get(key)) as unknown as Lore | null;
+      if (lore?.title) existingTitles.add(lore.title);
     }
+    const create = (type: string, title: string, content: string, tags: string[]) =>
+      existingTitles.has(title)
+        ? Promise.resolve("")
+        : createLoreEntry(type, title, content, tags);
 
-    console.log("🔄 Initializing default lore...");
+    console.log(`🔄 Checking default lore (${existingTitles.size} entries present)...`);
 
     // World Rules
-    await createLoreEntry(
+    await create(
       "world_rule",
       "Magic System",
       "Magic in this world is based on elemental forces. There are four primary elements: Fire, Water, Earth, and Air. Magic users can combine these elements to create powerful spells. Magic requires concentration and can be exhausting to use.",
       ["magic", "elements", "spells", "concentration"]
     );
 
-    await createLoreEntry(
+    await create(
       "world_rule",
       "Combat System",
       "Combat is turn-based and tactical. Characters have health points (HP) and can use various weapons and armor. Critical hits deal double damage, and armor reduces incoming damage. Special abilities can be used once per combat encounter.",
@@ -311,14 +318,14 @@ export async function initializeDefaultLore(): Promise<void> {
     );
 
     // Characters
-    await createLoreEntry(
+    await create(
       "character",
       "Eldric the Wise",
       "An ancient wizard who lives in a tower on the outskirts of the village. He is known for his wisdom and knowledge of ancient magic. He often helps travelers with advice and occasionally teaches magic to worthy students. He has a long white beard and always carries a staff with a glowing crystal.",
       ["wizard", "wise", "magic", "tower", "ancient"]
     );
 
-    await createLoreEntry(
+    await create(
       "character",
       "Captain Thorne",
       "The captain of the village guard. A stern but fair leader who protects the village from bandits and monsters. He is skilled with a sword and shield, and his men respect him greatly. He has a scar across his left cheek from an old battle.",
@@ -326,14 +333,14 @@ export async function initializeDefaultLore(): Promise<void> {
     );
 
     // Locations
-    await createLoreEntry(
+    await create(
       "location",
       "The Rusty Anchor Tavern",
       "A cozy tavern in the center of the village. The walls are decorated with fishing nets and old maps. The tavern serves the best ale in the region and is a popular gathering place for locals and travelers. The owner, Greta, is friendly and always has a story to tell.",
       ["tavern", "ale", "village", "gathering", "friendly"]
     );
 
-    await createLoreEntry(
+    await create(
       "location",
       "The Dark Forest",
       "A mysterious forest that surrounds the village. The trees are tall and ancient, and the canopy blocks most sunlight. Strange sounds can be heard at night, and locals say the forest is home to magical creatures. Few dare to venture deep into its depths.",
@@ -341,14 +348,14 @@ export async function initializeDefaultLore(): Promise<void> {
     );
 
     // Items
-    await createLoreEntry(
+    await create(
       "item",
       "Healing Potion",
       "A red liquid that glows faintly. When consumed, it restores health and can cure minor wounds. Made from rare herbs found in the Dark Forest. Each potion can heal 10-20 health points depending on the quality.",
       ["potion", "healing", "health", "herbs", "red"]
     );
 
-    await createLoreEntry(
+    await create(
       "item",
       "Magic Scroll",
       "An ancient parchment inscribed with magical runes. When read aloud, it can cast a spell once before the runes fade. The scrolls are rare and valuable, often found in ancient ruins or sold by traveling merchants.",
@@ -356,7 +363,7 @@ export async function initializeDefaultLore(): Promise<void> {
     );
 
     // Quests
-    await createLoreEntry(
+    await create(
       "quest",
       "The Missing Merchant",
       "A traveling merchant named Marcus has gone missing while traveling through the Dark Forest. His family is offering a reward for anyone who can find him or discover what happened to him. The quest involves investigating the forest and following clues.",

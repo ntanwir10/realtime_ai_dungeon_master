@@ -29,9 +29,10 @@ const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
 let socket: Socket;
 
 const createSocket = (): Socket => {
+  // Keep retrying (backoff 1s up to socket.io's 5s cap) so players recover from a
+  // backend restart without refreshing; the socket is created once per GameView.
   return io(API_URL, {
     reconnection: true,
-    reconnectionAttempts: 5,
     reconnectionDelay: 1000,
     timeout: 20000,
   });
@@ -110,23 +111,17 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
       showWarning("Connection lost. Attempting to reconnect...");
     });
 
+    // One status banner (the error card) instead of a toast per retry
     socket.on("connect_error", (error) => {
       console.error("❌ Connection error:", error);
       retries += 1;
-      const errorMessage = `Connection failed: ${
-        error.message || "Unknown error"
-      }. Retry ${retries}/5`;
+      // socket.active is false when the server refused us (e.g. too many connections): no auto-retry then
+      const errorMessage = socket.active
+        ? `Can't reach the game server (${error.message || "unknown error"}). Retrying… attempt ${retries}`
+        : `Connection refused: ${error.message || "unknown error"}`;
       setError(errorMessage);
-      showError(errorMessage);
+      if (retries === 1 || !socket.active) showError(errorMessage);
     });
-
-    // Reconnection events fire on the Manager (socket.io), not the Socket
-    const onReconnectFailed = () => {
-      console.error("❌ Reconnection failed");
-      setError("Failed to reconnect. Please refresh the page.");
-      showError("Failed to reconnect. Please refresh the page.");
-    };
-    socket.io.on("reconnect_failed", onReconnectFailed);
 
     socket.on(
       "game:joined",
@@ -215,7 +210,6 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
     // Cleanup function: drop listeners first so leaving doesn't toast "Connection lost"
     return () => {
       socket.removeAllListeners();
-      socket.io.off("reconnect_failed", onReconnectFailed);
       socket.disconnect();
     };
   }, [showError, showSuccess, showInfo, showWarning, onExit]);

@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { getClient, getSubscriber } from "./redisClient.js";
+// subscribe/unsubscribe go through the manager so channels survive a forced reconnect
+import { getClient, subscribe, unsubscribe } from "./redisClient.js";
 import { nanoid } from "nanoid";
 import { timingSafeEqual } from "crypto";
 import OpenAI from "openai";
@@ -13,10 +14,9 @@ export const getActiveSubscribers = () => activeSubscribers;
 
 export async function cleanupAllSubscribers() {
   try {
-    const subscriber = getSubscriber();
     for (const sessionId of Array.from(activeSubscribers)) {
       const channel = `game:${sessionId}:updates`;
-      await subscriber.unsubscribe(channel);
+      await unsubscribe(channel);
       console.log(`✅ Unsubscribed from channel: ${channel}`);
     }
     activeSubscribers.clear();
@@ -341,8 +341,10 @@ Describe what happens next in a vivid, engaging way. Keep your response under 20
     }
 
     try {
-      // Still try to publish the fallback response
+      // The fallback narrative tells every player what happened, so don't also
+      // throw (the caller would send the sender a second, generic error)
       await publish({ type: "narrative", narrative: fallbackResponse, error: true });
+      return fallbackResponse;
     } catch (publishError) {
       console.error("❌ Failed to publish fallback response:", publishError);
     }
@@ -365,7 +367,7 @@ export async function setupSessionSubscriber(sessionId: string, io: any) {
 
     const channel = `game:${sessionId}:updates`;
 
-    await getSubscriber().subscribe(channel, (message: string) => {
+    await subscribe(channel, (message: string) => {
       try {
         const data = JSON.parse(message);
         io.to(sessionId).emit("game:update", data);
@@ -395,7 +397,7 @@ export async function setupSessionSubscriber(sessionId: string, io: any) {
 export async function removeSessionSubscriber(sessionId: string) {
   try {
     const channel = `game:${sessionId}:updates`;
-    await getSubscriber().unsubscribe(channel);
+    await unsubscribe(channel);
     activeSubscribers.delete(sessionId);
     console.log(`✅ Unsubscribed from channel: ${channel}`);
   } catch (error) {

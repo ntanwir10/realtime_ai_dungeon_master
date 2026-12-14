@@ -64,8 +64,11 @@ export const errorHandler = (
   res: Response,
   next: NextFunction
 ) => {
-  const statusCode = error.statusCode || 500;
-  const isOperational = error.isOperational || false;
+  // Respect `status` too: express.json() reports malformed bodies as status 400
+  const statusCode =
+    error.statusCode || (error as AppError & { status?: number }).status || 500;
+  // Client errors (4xx) describe the client's own request, so they are safe to show
+  const isOperational = error.isOperational || statusCode < 500;
 
   // Log error details
   console.error("❌ Error occurred:", {
