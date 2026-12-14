@@ -30,6 +30,11 @@ if ! command -v docker-compose &> /dev/null; then
 fi
 
 # The backend reads its settings, including the OpenAI key, from backend/.env.production
+# (untracked, so the real key is never committed)
+if [ ! -f backend/.env.production ]; then
+    echo -e "${YELLOW}⚠️  Create it first: cp backend/.env.production.example backend/.env.production${NC}"
+    exit 1
+fi
 if grep -qE '^OPENAI_API_KEY=(your_openai_api_key_here)?$' backend/.env.production; then
     echo -e "${YELLOW}⚠️  Set OPENAI_API_KEY in backend/.env.production before deploying.${NC}"
     exit 1

@@ -91,6 +91,8 @@ async function retryOperation<T>(
 
 // Sessions expire after this long without activity.
 const SESSION_TTL_SECONDS = 24 * 60 * 60;
+// Sorted set of session ids scored by last activity: lists sessions without scanning KEYS
+const ACTIVE_SESSIONS = "games:active";
 // Turns of history sent to the AI (one player command + one DM reply each).
 const HISTORY_TURNS = 10;
 
@@ -206,6 +208,7 @@ async function touchSession(sessionId: string): Promise<void> {
     .expire(`game:${sessionId}:events`, SESSION_TTL_SECONDS)
     .expire(`game:${sessionId}:players`, SESSION_TTL_SECONDS)
     .expire(charactersKey(sessionId), SESSION_TTL_SECONDS)
+    .zAdd(ACTIVE_SESSIONS, { score: Date.now(), value: sessionId })
     .exec();
 }
 
@@ -236,9 +239,22 @@ export async function getSessionHistory(
 }
 
 // shortcut: assumes a single backend instance (no sockets survive a restart); with several instances, track players per instance
-export async function clearAllPlayers(): Promise<void> {
-  const keys = await getClient().keys("game:*:players");
-  if (keys.length > 0) await getClient().del(keys);
+// Runs once at startup (the only KEYS scan left): rebuilds the session index from the
+// sessions that exist, which also picks up sessions created before the index did, and
+// clears player lists.
+// shortcut: assumes a single backend instance (no sockets survive a restart); with several
+// instances, track players per instance
+export async function resetSessionsOnStartup(): Promise<void> {
+  const client = getClient();
+  const stateKeys = await client.keys("game:*:state");
+  const multi = client.multi().del(ACTIVE_SESSIONS);
+  for (const key of stateKeys) {
+    const sessionId = key.split(":")[1];
+    const lastActivity = Number(await client.hGet(key, "last_activity")) || Date.now();
+    multi.zAdd(ACTIVE_SESSIONS, { score: lastActivity, value: sessionId });
+    multi.del(`game:${sessionId}:players`);
+  }
+  await multi.exec();
 }
 
 // Returns a secret owner token; only its holder may delete the session
@@ -262,6 +278,7 @@ export async function createGameSession(): Promise<{
             owner_token: ownerToken,
           })
           .expire(key, SESSION_TTL_SECONDS)
+          .zAdd(ACTIVE_SESSIONS, { score: Date.now(), value: sessionId })
           .exec(),
       "Create game session"
     );
@@ -509,18 +526,23 @@ export async function getActiveSessions(): Promise<
     lastActivity: number;
   }>
 > {
-  try {
-    const client = getClient();
+  // Errors propagate: during an outage the API should say so, not report "no sessions"
+  const client = getClient();
+  // Forget sessions idle past the TTL (their keys have expired), then list newest first
+  await client.zRemRangeByScore(
+    ACTIVE_SESSIONS,
+    "-inf",
+    Date.now() - SESSION_TTL_SECONDS * 1000
+  );
+  const sessionIds = await client.zRange(ACTIVE_SESSIONS, 0, -1, { REV: true });
+  const sessions = [];
 
-    // Get all game session keys
-    const sessionKeys = await client.keys("game:*:state");
-    const sessions = [];
+  for (const sessionId of sessionIds) {
+    const state = await client.hGetAll(`game:${sessionId}:state`);
 
-    for (const key of sessionKeys) {
-      const sessionId = key.split(":")[1];
-      const state = await client.hGetAll(key);
-
-      if (state.status === "active" || state.status === "initializing") {
+    if (!state.status) {
+      await client.zRem(ACTIVE_SESSIONS, sessionId); // expired or deleted elsewhere
+    } else if (state.status === "active" || state.status === "initializing") {
         // Get player count from session
         const playerCount =
           (await client.sCard(`game:${sessionId}:players`)) || 0;
@@ -532,15 +554,10 @@ export async function getActiveSessions(): Promise<
           createdAt: parseInt(state.created_at || "0"),
           lastActivity,
         });
-      }
     }
-
-    // Sort by last activity (most recent first)
-    return sessions.sort((a, b) => b.lastActivity - a.lastActivity);
-  } catch (error) {
-    console.error("❌ Failed to get active sessions:", error);
-    return [];
   }
+
+  return sessions;
 }
 
 export async function getSessionDetails(sessionId: string): Promise<{
@@ -632,6 +649,7 @@ export async function deleteSession(sessionId: string): Promise<boolean> {
     await client.del(`game:${sessionId}:events`);
     await client.del(`game:${sessionId}:players`);
     await client.del(charactersKey(sessionId));
+    await client.zRem(ACTIVE_SESSIONS, sessionId);
 
     // Remove session subscriber
     await removeSessionSubscriber(sessionId);

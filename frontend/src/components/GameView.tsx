@@ -330,7 +330,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
       {/* Header */}
       <FadeInContainer delay={0}>
         <div className="container mx-auto px-4 py-6">
-          <div className="flex justify-between items-center">
+          <div className="flex flex-wrap justify-between items-center gap-2">
             <div className="flex items-center space-x-4">
               <Button variant="ghost" size="sm" onClick={onExit}>
                 <ArrowLeft className="h-4 w-4 mr-2" />
@@ -338,7 +338,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
               </Button>
               <div className="flex items-center space-x-2">
                 <Sparkles className="h-6 w-6 text-primary" />
-                <h1 className="text-xl font-bold">AI Dungeon Master</h1>
+                <h1 className="hidden sm:block text-xl font-bold">AI Dungeon Master</h1>
               </div>
             </div>
             <div className="flex items-center space-x-4">
@@ -371,7 +371,12 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
                     <code className="px-2 py-1 bg-muted rounded text-sm font-mono border border-border">
                       {sessionId}
                     </code>
-                    <Button variant="outline" size="sm" onClick={copySessionId}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={copySessionId}
+                      aria-label="Copy invite link"
+                    >
                       {copied ? (
                         <CheckCircle className="h-4 w-4 text-green-500" />
                       ) : (
@@ -403,7 +408,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
         )}
 
         {/* Game Interface */}
-        <div className="grid lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Story Log */}
           <div className="lg:col-span-2">
             <FadeInContainer delay={200}>

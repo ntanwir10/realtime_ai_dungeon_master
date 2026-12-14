@@ -24,7 +24,7 @@ import {
   safeEqual,
   getSessionHistory,
   getCharacters,
-  clearAllPlayers,
+  resetSessionsOnStartup,
   setupSessionSubscriber,
   getActiveSessions,
   getSessionDetails,
@@ -150,8 +150,8 @@ async function startServer() {
     await redisConnection;
     console.log("✅ Redis client connected successfully.");
 
-    // No sockets survive a restart, so any players left in Redis are stale
-    await clearAllPlayers();
+    // Rebuild the session index; no sockets survive a restart, so player lists are stale
+    await resetSessionsOnStartup();
 
     // Initialize lore system
     try {
@@ -314,28 +314,8 @@ async function startServer() {
             type,
           });
         } else {
-          // Get all lore entries using basic Redis operations
-          const { getClient } = await import("./redisClient.js");
-          const client = await getClient();
-          const allKeys = await client.keys("lore:*");
-          const loreKeys = allKeys.filter(
-            (key: string) =>
-              key.startsWith("lore:") &&
-              !key.includes(":type:") &&
-              !key.includes(":tag:")
-          );
-
-          const allLore = [];
-          for (const key of loreKeys) {
-            try {
-              const loreData = await client.json.get(key);
-              if (loreData) {
-                allLore.push(loreData as any);
-              }
-            } catch (error) {
-              console.warn(`⚠️ Failed to get lore from ${key}:`, error);
-            }
-          }
+          const { getAllLore } = await import("./loreService.js");
+          const allLore = await getAllLore();
 
           res.json({
             success: true,

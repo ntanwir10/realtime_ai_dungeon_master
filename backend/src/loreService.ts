@@ -98,81 +98,69 @@ export async function createLoreEntry(
   }
 }
 
-// Calculate cosine similarity between two vectors
-function cosineSimilarity(vecA: number[], vecB: number[]): number {
-  if (vecA.length !== vecB.length) {
-    return 0;
+// Vector index over the lore JSON documents (Redis 8 / Redis Stack search module).
+// Replaces scanning every lore key and computing cosine similarity in the app.
+const LORE_INDEX = "idx:lore";
+const EMBEDDING_DIM = 1536; // text-embedding-3-small
+
+export async function ensureLoreIndex(): Promise<void> {
+  const client = getClient();
+  try {
+    await client.ft.info(LORE_INDEX);
+  } catch {
+    // Only JSON documents are indexed, so the lore:type:* / lore:tag:* sets are skipped
+    await client.ft.create(
+      LORE_INDEX,
+      {
+        "$.embedding": {
+          type: "VECTOR",
+          AS: "embedding",
+          ALGORITHM: "FLAT",
+          TYPE: "FLOAT32",
+          DIM: EMBEDDING_DIM,
+          DISTANCE_METRIC: "COSINE",
+        },
+        "$.type": { type: "TAG", AS: "type" },
+      },
+      { ON: "JSON", PREFIX: "lore:" }
+    );
+    console.log(`✅ Created lore vector index ${LORE_INDEX}`);
   }
-
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-
-  for (let i = 0; i < vecA.length; i++) {
-    dotProduct += vecA[i] * vecB[i];
-    normA += vecA[i] * vecA[i];
-    normB += vecB[i] * vecB[i];
-  }
-
-  if (normA === 0 || normB === 0) {
-    return 0;
-  }
-
-  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
-// Search lore by similarity using cosine similarity
+// All lore entries, read through the index instead of scanning KEYS
+export async function getAllLore(): Promise<Lore[]> {
+  const result = await getClient().ft.search(LORE_INDEX, "*", {
+    LIMIT: { from: 0, size: 1000 },
+    RETURN: ["$"],
+  });
+  return result.documents.map(({ value }) => JSON.parse(String(value["$"])) as Lore);
+}
+
+// Nearest lore entries to the query (KNN on the vector index), optionally of one type
 export async function searchLoreBySimilarity(
   query: string,
   limit: number = 5,
   type?: string
-): Promise<Lore[]> {
+): Promise<Pick<Lore, "type" | "title" | "content">[]> {
   try {
-    const client = await getClient();
-    const queryEmbedding = await generateEmbedding(query);
-
-    // Get lore IDs based on type filter
-    let loreIds: string[] = [];
-
-    if (type) {
-      loreIds = await client.sMembers(`lore:type:${type}`);
-    } else {
-      // Get all lore IDs (this is a simplified approach)
-      const allKeys = await client.keys("lore:*");
-      loreIds = allKeys
-        .filter(
-          (key) =>
-            key.startsWith("lore:") &&
-            !key.includes(":type:") &&
-            !key.includes(":tag:")
-        )
-        .map((key) => key.replace("lore:", ""));
-    }
-
-    // Get all lore entries and calculate similarity
-    const loreWithSimilarity: { lore: Lore; similarity: number }[] = [];
-
-    for (const id of loreIds) {
-      try {
-        const loreData = await client.json.get(`lore:${id}`);
-        if (loreData) {
-          const lore = loreData as unknown as Lore;
-          const similarity = cosineSimilarity(queryEmbedding, lore.embedding);
-          loreWithSimilarity.push({ lore, similarity });
-        }
-      } catch (error) {
-        console.warn(`⚠️ Failed to get lore entry ${id}:`, error);
+    const embedding = await generateEmbedding(query);
+    const filter = type ? `(@type:{${type.replace(/[^\w]/g, "")}})` : "*";
+    const result = await getClient().ft.search(
+      LORE_INDEX,
+      `${filter}=>[KNN ${limit} @embedding $vec AS score]`,
+      {
+        PARAMS: { vec: Buffer.from(new Float32Array(embedding).buffer) },
+        SORTBY: "score",
+        DIALECT: 2,
+        RETURN: ["$.type", "$.title", "$.content"],
       }
-    }
-
-    // Sort by similarity and return top results
-    const sortedLore = loreWithSimilarity
-      .sort((a, b) => b.similarity - a.similarity)
-      .slice(0, limit)
-      .map((item) => item.lore);
-
-    console.log(`✅ Found ${sortedLore.length} relevant lore entries`);
-    return sortedLore;
+    );
+    return result.documents.map(({ value }) => ({
+      type: String(value["$.type"]),
+      title: String(value["$.title"]),
+      content: String(value["$.content"]),
+    }));
   } catch (error) {
     console.error("❌ Failed to search lore:", error);
     return [];
@@ -278,6 +266,7 @@ export async function deleteLoreEntry(id: string): Promise<boolean> {
 export async function initializeDefaultLore(): Promise<void> {
   try {
     const client = await getClient();
+    await ensureLoreIndex();
 
     // Check if lore already exists
     const existingKeys = await client.keys("lore:*");

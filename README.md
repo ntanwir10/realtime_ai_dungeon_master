@@ -382,7 +382,7 @@ npm run dev
 
 Production build of the backend: `cd backend && npm run build && npm start` (runs `dist/src/server.js`).
 
-**Tests:** `cd backend && npm test` runs 11 end-to-end tests against the real backend, a Redis with the JSON module, and a fake OpenAI server (no paid calls). It uses Redis database 15 by default; override with `TEST_REDIS_URL`.
+**Tests:** `cd backend && npm test` runs 11 end-to-end tests against the real backend, a fake OpenAI server (no paid calls) and a separate, disposable Redis server on port 6380 (`docker run -d --name rtdm-tests-redis -p 6380:6379 redis:8.2.12-bookworm`; override with `TEST_REDIS_URL`). Use a separate server rather than a database number: node-redis ignores the `/db` part of the URL and search indexes are server-wide, and the tests clear lore and indexes on the server they use.
 
 ### Docker Commands
 
@@ -537,7 +537,8 @@ docker buildx build --platform linux/arm64 -t ai-dungeon-frontend ./frontend
 #### **docker-compose.prod.yml (Production)**
 
 - **Production optimizations**: Health checks, restart policies
-- **Only nginx is the public entry point (port 5173)**: it proxies `/api` and `/socket.io` to the backend, whose port is not published
+- **Only nginx is the public entry point (port 5173)**: it proxies `/api` and `/socket.io` to the backend; the backend and Redis ports are not published
+- **Settings**: `cp backend/.env.production.example backend/.env.production`, then set `OPENAI_API_KEY` (and optionally `ADMIN_TOKEN`). `backend/.env.production` is gitignored so the real key is never committed
 - **Deploy**: `docker compose -f docker-compose.prod.yml up -d --build` or `scripts/deploy.sh`
 - **Service dependencies**: Proper startup order
 

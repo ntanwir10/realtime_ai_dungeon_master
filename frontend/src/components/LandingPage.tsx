@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -42,7 +42,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
     onJoinSession(sessionId);
   };
 
-  const fetchSessions = async () => {
+  const fetchSessions = useCallback(async () => {
     setLoading(true);
     try {
       const apiUrl = import.meta.env.VITE_API_URL || "";
@@ -60,10 +60,11 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
       }
     } catch (error) {
       console.error("❌ Error fetching sessions:", error);
+      showError("Couldn't load active sessions. Is the server running?");
     } finally {
       setLoading(false);
     }
-  };
+  }, [showError]);
 
   const handleDeleteSession = async (sessionId: string) => {
     try {
@@ -157,7 +158,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
 
   useEffect(() => {
     fetchSessions();
-  }, []);
+  }, [fetchSessions]);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-background to-muted/20">
@@ -199,7 +200,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
         </div>
 
         {/* Main Content Grid */}
-        <div className="grid lg:grid-cols-2 gap-8 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start">
           {/* Left Column - Create & Join Sessions */}
           <div className="space-y-6">
             {/* Create New Session */}
@@ -252,6 +253,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                   <div className="relative">
                     <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                     <Input
+                      aria-label="Search sessions"
                       placeholder="Search sessions..."
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
@@ -297,9 +299,9 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                     {filteredSessions.map((session) => (
                       <div
                         key={session.sessionId}
-                        className="flex items-center justify-between p-4 border rounded-lg hover:bg-muted/50 transition-colors"
+                        className="flex flex-wrap items-center justify-between gap-2 p-4 border rounded-lg hover:bg-muted/50 transition-colors"
                       >
-                        <div className="flex items-center space-x-3">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
                           <div className="flex items-center space-x-2">
                             <Users className="h-4 w-4 text-muted-foreground" />
                             <span className="font-mono text-sm">
@@ -328,6 +330,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                             <Button
                               size="sm"
                               variant="destructive"
+                              aria-label={`Delete session ${session.sessionId}`}
                               onClick={() =>
                                 handleDeleteSession(session.sessionId)
                               }

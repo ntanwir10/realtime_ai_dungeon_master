@@ -1,7 +1,10 @@
 // End-to-end tests: starts the real backend against Redis and a fake OpenAI server.
-// Needs a Redis with the JSON module (Redis 8, or redis/redis-stack):
-//   docker run -d -p 6379:6379 redis:8.2.12-bookworm
-// Uses Redis database 15 by default so dev data is untouched (override with TEST_REDIS_URL).
+// Needs its own disposable Redis server with the JSON and search modules (Redis 8), on
+// port 6380 by default so it never touches dev data on 6379:
+//   docker run -d --name rtdm-tests-redis -p 6380:6379 redis:8.2.12-bookworm
+// Override with TEST_REDIS_URL. Use a separate server, not a database number: node-redis 5.8
+// ignores the /db part of the URL and search indexes are server-wide anyway. Setup clears
+// the server's lore, search index and session index.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -10,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { createClient } from "redis";
 import { io } from "socket.io-client";
 
-const REDIS_URL = process.env.TEST_REDIS_URL || "redis://localhost:6379/15";
+const REDIS_URL = process.env.TEST_REDIS_URL || "redis://localhost:6380";
 const PORT = 3900 + Math.floor(Math.random() * 90);
 const BASE = `http://localhost:${PORT}`;
 const ADMIN_TOKEN = "test-admin-token";
@@ -19,6 +22,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Fake OpenAI: free and deterministic. Chat replies echo the "story so far" from the prompt
 // (so tests can see what history the DM got) and take 1.5s (so the one-call lock is testable).
 let chatCalls = 0;
+let promptsWithLore = 0;
 const fakeOpenAI = http.createServer((req, res) => {
   let body = "";
   req.on("data", (chunk) => (body += chunk));
@@ -27,12 +31,14 @@ const fakeOpenAI = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url.endsWith("/embeddings")) {
       const n = String(json.input ?? "").length;
-      const embedding = Array.from({ length: 8 }, (_, i) => ((n % (i + 2)) + 1) / 10);
+      // Same size as text-embedding-3-small, so the vector index is exercised for real
+      const embedding = Array.from({ length: 1536 }, (_, i) => ((n % (i + 2)) + 1) / 10);
       return res.end(JSON.stringify({ object: "list", data: [{ object: "embedding", index: 0, embedding }], model: "fake", usage: { prompt_tokens: 0, total_tokens: 0 } }));
     }
     if (req.url.endsWith("/chat/completions")) {
       chatCalls++;
       const prompt = json.messages?.[0]?.content ?? "";
+      if (prompt.includes("RELEVANT WORLD KNOWLEDGE")) promptsWithLore++;
       const story = prompt.split("Story so far")[1]?.split(" now does:")[0] ?? "";
       const narrative = `The DM recalls: ${story.trim()}`;
       // Structured turn when asked for one: every turn moves the actor, costs 5 HP and gives a key
@@ -91,8 +97,11 @@ before(async () => {
   await new Promise((resolve) => fakeOpenAI.listen(0, "127.0.0.1", resolve));
   redis = createClient({ url: REDIS_URL });
   await redis.connect();
-  const stale = await redis.keys("ratelimit:*");
-  if (stale.length) await redis.del(stale);
+  // Start from a clean slate in the test database: lore is re-created (with the fake
+  // embeddings) and indexed when the backend starts
+  const stale = [...(await redis.keys("ratelimit:*")), ...(await redis.keys("lore:*")), "games:active"];
+  await redis.del(stale);
+  await redis.ft.dropIndex("idx:lore").catch(() => {});
 
   server = spawn("node_modules/.bin/tsx", ["src/server.ts"], {
     cwd: fileURLToPath(new URL("..", import.meta.url)),
@@ -162,6 +171,7 @@ test("the DM is given earlier turns", async () => {
   guest.emit("game:command", { command: "Who just spoke?" });
   const narrative = await waitFor(guest, "game:update", (d) => d.type === "narrative");
   assert.match(narrative.narrative, /Zorblax/, "history with the first turn reached the prompt");
+  assert.ok(promptsWithLore >= 2, "relevant lore from the vector index reached the prompt");
   assert.doesNotMatch(narrative.narrative, /^DM:/);
 });
 
@@ -210,11 +220,14 @@ test("switching sessions leaves the old room and player list", async () => {
 });
 
 test("only the owner can delete; players are told and later commands refused", async () => {
+  const listed = async () => (await (await fetch(`${BASE}/api/sessions`)).json()).sessions.map((x) => x.sessionId);
+  assert.ok((await listed()).includes(session.sessionId), "the session is listed");
   const del = (token) => fetch(`${BASE}/api/sessions/${session.sessionId}`, { method: "DELETE", headers: token ? { "X-Owner-Token": token } : {} });
   assert.equal((await del()).status, 403);
   assert.equal((await del("wrong-token")).status, 403);
   assert.equal((await del(session.ownerToken)).status, 200);
   await waitFor(guest, "game:session_deleted");
+  assert.ok(!(await listed()).includes(session.sessionId), "and no longer listed after delete");
 
   host.inbox.length = 0;
   host.emit("game:command", { command: "Anyone there?" });
