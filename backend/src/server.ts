@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import { createServer } from "http";
 import { Server, Socket } from "socket.io";
 import cors from "cors";
+import { createHash } from "crypto";
 import {
   generalLimiter,
   sessionCreationLimiter,
@@ -22,6 +23,7 @@ import {
   isSessionOwner,
   safeEqual,
   getSessionHistory,
+  getCharacters,
   clearAllPlayers,
   setupSessionSubscriber,
   getActiveSessions,
@@ -91,6 +93,14 @@ const socketIp = (socket: Socket): string => {
 // Per-instance state: sockets and their rooms live on this process anyway
 const connectionsPerIp = new Map<string, number>();
 const busySessions = new Set<string>(); // sessions with an AI call in flight
+
+// Public player id derived from a secret key the browser keeps: it survives refreshes and
+// reconnects, and seeing someone's (public) id doesn't let you act as them.
+// Clients without a key get a per-connection id, as before.
+const playerIdFrom = (socket: Socket, key: unknown): string =>
+  typeof key === "string" && key.length >= 16 && key.length <= 100
+    ? createHash("sha256").update(key).digest("hex").slice(0, 16)
+    : socket.id;
 
 // CORS middleware
 app.use(
@@ -442,7 +452,7 @@ async function startServer() {
         socketErrorHandler(socket, error);
       });
 
-      socket.on("game:join", async (data: { sessionId: string }) => {
+      socket.on("game:join", async (data: { sessionId: string; playerKey?: string }) => {
         try {
           if (typeof data?.sessionId !== "string" || !data.sessionId) {
             socket.emit("game:error", {
@@ -452,12 +462,13 @@ async function startServer() {
             return;
           }
 
+          const playerId = playerIdFrom(socket, data.playerKey);
           console.log(
-            `🎮 Player ${socket.id} joining game session: ${data.sessionId}`
+            `🎮 Player ${playerId} joining game session: ${data.sessionId}`
           );
 
           // Join the session in Redis
-          const joined = await joinSession(data.sessionId, socket.id);
+          const joined = await joinSession(data.sessionId, playerId);
           if (!joined) {
             socket.emit("game:error", {
               message: "Session not found or inactive",
@@ -471,9 +482,9 @@ async function startServer() {
           const previous = socket.data.sessionId;
           if (previous && previous !== data.sessionId) {
             socket.leave(previous);
-            await leaveSession(previous, socket.id);
+            await leaveSession(previous, playerId);
             socket.to(previous).emit("game:player_left", {
-              playerId: socket.id,
+              playerId,
               sessionId: previous,
               timestamp: Date.now(),
             });
@@ -481,6 +492,7 @@ async function startServer() {
 
           socket.join(data.sessionId);
           socket.data.sessionId = data.sessionId;
+          socket.data.playerId = playerId;
 
           // Set up pub/sub for this session if not already done
           try {
@@ -496,15 +508,16 @@ async function startServer() {
 
           socket.emit("game:joined", {
             sessionId: data.sessionId,
-            playerId: socket.id,
+            playerId,
             history: await getSessionHistory(data.sessionId),
+            characters: await getCharacters(data.sessionId),
             timestamp: Date.now(),
           });
 
           // Notify other players in the session (not on a repeat join)
           if (previous !== data.sessionId) {
             socket.to(data.sessionId).emit("game:player_joined", {
-              playerId: socket.id,
+              playerId,
               sessionId: data.sessionId,
               timestamp: Date.now(),
             });
@@ -584,7 +597,7 @@ async function startServer() {
 
           // Logs the turn, broadcasts it, and gets the AI response
           try {
-            await getAIResponse(sessionId, socket.id, command);
+            await getAIResponse(sessionId, socket.data.playerId, command);
           } finally {
             busySessions.delete(sessionId);
           }
@@ -598,21 +611,28 @@ async function startServer() {
         }
       });
 
-      socket.on("disconnect", (reason) => {
-        if (socket.data.sessionId) {
+      socket.on("disconnect", async (reason) => {
+        const { sessionId, playerId } = socket.data;
+        if (sessionId) {
           console.log(
-            `🔌 Player ${socket.id} disconnected from session: ${socket.data.sessionId} - Reason: ${reason}`
+            `🔌 Player ${playerId} disconnected from session: ${sessionId} - Reason: ${reason}`
           );
-          // Remove player from Redis session
-          leaveSession(socket.data.sessionId, socket.id).catch((error) => {
+          try {
+            // The same player may still be here in another tab (one player key per browser)
+            const stillHere = (await io.in(sessionId).fetchSockets()).some(
+              (other) => other.data.playerId === playerId
+            );
+            if (!stillHere) {
+              await leaveSession(sessionId, playerId);
+              socket.to(sessionId).emit("game:player_left", {
+                playerId,
+                sessionId,
+                timestamp: Date.now(),
+              });
+            }
+          } catch (error) {
             console.error("❌ Error leaving session:", error);
-          });
-
-          socket.to(socket.data.sessionId).emit("game:player_left", {
-            playerId: socket.id,
-            sessionId: socket.data.sessionId,
-            timestamp: Date.now(),
-          });
+          }
         } else {
           console.log(
             `🔌 Socket disconnected: ${socket.id} (was not in any session) - Reason: ${reason}`

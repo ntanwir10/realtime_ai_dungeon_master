@@ -97,6 +97,87 @@ const HISTORY_TURNS = 10;
 const playerLabel = (playerId: string) =>
   playerId === "DM" ? "DM" : `Player ${playerId.slice(0, 4)}`;
 
+// --- Shared world state: one character per player, kept in game:{id}:characters ---
+export interface Character {
+  location: string;
+  hp: number;
+  inventory: string[];
+}
+
+const NEW_CHARACTER: Character = {
+  location: "The Rusty Anchor Tavern",
+  hp: 100,
+  inventory: [],
+};
+const MAX_ITEMS = 30;
+
+const charactersKey = (sessionId: string) => `game:${sessionId}:characters`;
+
+export async function getCharacters(
+  sessionId: string
+): Promise<Record<string, Character>> {
+  const raw = await getClient().hGetAll(charactersKey(sessionId));
+  return Object.fromEntries(
+    Object.entries(raw).map(([id, json]) => [id, JSON.parse(json) as Character])
+  );
+}
+
+// What the DM reports for a turn (OpenAI structured output)
+interface Turn {
+  narrative: string;
+  location: string | null;
+  hp_change: number;
+  items_gained: string[];
+  items_lost: string[];
+}
+
+const TURN_SCHEMA = {
+  name: "dm_turn",
+  strict: true,
+  schema: {
+    type: "object",
+    properties: {
+      narrative: { type: "string" },
+      location: { type: ["string", "null"] },
+      hp_change: { type: "integer" },
+      items_gained: { type: "array", items: { type: "string" } },
+      items_lost: { type: "array", items: { type: "string" } },
+    },
+    required: ["narrative", "location", "hp_change", "items_gained", "items_lost"],
+    additionalProperties: false,
+  },
+};
+
+// Model output is still untrusted input: fall back to plain narrative if it isn't valid JSON
+function parseTurn(content: string): Turn {
+  const noChange = { location: null, hp_change: 0, items_gained: [], items_lost: [] };
+  try {
+    const t = JSON.parse(content);
+    return {
+      narrative: typeof t.narrative === "string" ? t.narrative : content,
+      location: typeof t.location === "string" ? t.location : null,
+      hp_change: Number.isFinite(t.hp_change) ? Math.round(t.hp_change) : 0,
+      items_gained: Array.isArray(t.items_gained) ? t.items_gained.filter((i: unknown) => typeof i === "string") : [],
+      items_lost: Array.isArray(t.items_lost) ? t.items_lost.filter((i: unknown) => typeof i === "string") : [],
+    };
+  } catch {
+    return { narrative: content, ...noChange };
+  }
+}
+
+export function applyTurn(character: Character, turn: Turn): Character {
+  const lost = new Set(turn.items_lost.map((i) => i.trim().toLowerCase()));
+  const gained = turn.items_gained.map((i) => i.trim().slice(0, 60)).filter(Boolean);
+  return {
+    location: turn.location?.trim().slice(0, 80) || character.location,
+    hp: Math.max(0, Math.min(100, character.hp + turn.hp_change)),
+    inventory: [
+      ...character.inventory.filter((i) => !lost.has(i.toLowerCase())),
+      ...gained,
+    ].slice(-MAX_ITEMS),
+  };
+}
+
 // Constant-time string compare for secrets
 export const safeEqual = (a: string, b: string): boolean => {
   const x = Buffer.from(a);
@@ -124,6 +205,7 @@ async function touchSession(sessionId: string): Promise<void> {
     .expire(`game:${sessionId}:state`, SESSION_TTL_SECONDS)
     .expire(`game:${sessionId}:events`, SESSION_TTL_SECONDS)
     .expire(`game:${sessionId}:players`, SESSION_TTL_SECONDS)
+    .expire(charactersKey(sessionId), SESSION_TTL_SECONDS)
     .exec();
 }
 
@@ -245,15 +327,13 @@ export async function getAIResponse(
     );
 
   try {
-    const stateKey = `game:${sessionId}:state`;
-
     // Read history before logging this command so the prompt doesn't repeat it
-    const [history, state] = await Promise.all([
+    const [history, characters] = await Promise.all([
       retryOperation(
         () => getSessionHistory(sessionId, HISTORY_TURNS * 2),
         "Get game history"
       ),
-      retryOperation(() => getClient().hGetAll(stateKey), "Get game state"),
+      retryOperation(() => getCharacters(sessionId), "Get characters"),
     ]);
 
     await logEvent(sessionId, playerId, { action: "command", target: command });
@@ -261,10 +341,14 @@ export async function getAIResponse(
     // Everyone in the session sees who acted before the DM answers
     await publish({ type: "command" });
 
-    // Never send the owner token to the AI: it could repeat it to every player
-    const { owner_token: _ownerToken, ...gameState } = state || {};
     const storyHistory = history
       .map((entry) => `${playerLabel(entry.playerId)}: ${entry.text}`)
+      .join("\n");
+    const party = Object.entries(characters)
+      .map(
+        ([id, c]) =>
+          `- ${playerLabel(id)}${id === playerId ? " (acting now)" : ""}: HP ${c.hp}/100, at ${c.location}, carrying ${c.inventory.length ? c.inventory.join(", ") : "nothing"}`
+      )
       .join("\n");
 
     // Get contextual lore for enhanced AI responses
@@ -273,9 +357,10 @@ export async function getAIResponse(
       storyHistory.split("\n")
     );
 
-    const prompt = `You are a text-based RPG game master. 
+    const prompt = `You are a text-based RPG game master.
 
-Current game state: ${JSON.stringify(gameState, null, 2)}
+The party:
+${party || "- (no characters yet)"}
 
 Story so far:
 ${storyHistory || "This is the beginning of the adventure."}
@@ -284,7 +369,10 @@ ${playerLabel(playerId)} now does: "${command}"
 
 ${loreContext}
 
-Describe what happens next in a vivid, engaging way. Keep your response under 200 words. Use the world knowledge provided to make your response consistent with the established lore.`;
+Describe what happens next in a vivid, engaging way, in under 200 words, consistent with the world knowledge above. Then report how this turn changed ${playerLabel(playerId)}:
+- location: the place where they are at the END of your narrative, as a short name (e.g. "The Village Square"); null only if they stayed where they were
+- hp_change: negative for damage, positive for healing, 0 if none
+- items_gained / items_lost: only items actually picked up, received, used up or dropped in your narrative; they can only lose items they carry`;
 
     // Call OpenAI API with error handling
     if (!openai) {
@@ -297,22 +385,30 @@ Describe what happens next in a vivid, engaging way. Keep your response under 20
     const response = await openai.chat.completions.create({
       model: "gpt-4o-mini",
       messages: [{ role: "user", content: prompt }],
-      max_tokens: 500,
+      max_tokens: 600,
       temperature: 0.8,
+      response_format: { type: "json_schema", json_schema: TURN_SCHEMA },
     });
 
+    const turn = parseTurn(response.choices[0].message.content ?? "");
     const narrative =
       // The model sometimes copies the "DM:" label used in the history lines
-      response.choices[0].message.content?.trim().replace(/^DM:\s*/i, "") ||
-      "The world is silent.";
+      turn.narrative.trim().replace(/^DM:\s*/i, "") || "The world is silent.";
+    const updated = applyTurn(characters[playerId] ?? NEW_CHARACTER, turn);
 
-    // Store the DM's reply so later turns and late joiners see it
-    // (skip if the session was deleted while the AI was answering)
+    // Store the DM's reply and the new character state so later turns and late
+    // joiners see them (skip if the session was deleted while the AI was answering)
     if (await sessionExists(sessionId)) {
       await logEvent(sessionId, "DM", { action: "narrative", target: narrative });
+      await getClient().hSet(charactersKey(sessionId), playerId, JSON.stringify(updated));
     }
     await retryOperation(
-      () => publish({ type: "narrative", narrative }),
+      () =>
+        publish({
+          type: "narrative",
+          narrative,
+          characters: { ...characters, [playerId]: updated },
+        }),
       "Publish narrative"
     );
 
@@ -492,6 +588,8 @@ export async function joinSession(
 
     // Add player to session
     await client.sAdd(`game:${sessionId}:players`, playerId);
+    // New players start with a fresh character; returning players keep theirs
+    await client.hSetNX(charactersKey(sessionId), playerId, JSON.stringify(NEW_CHARACTER));
     await touchSession(sessionId);
 
     console.log(`✅ Player ${playerId} joined session ${sessionId}`);
@@ -533,6 +631,7 @@ export async function deleteSession(sessionId: string): Promise<boolean> {
     await client.del(`game:${sessionId}:state`);
     await client.del(`game:${sessionId}:events`);
     await client.del(`game:${sessionId}:players`);
+    await client.del(charactersKey(sessionId));
 
     // Remove session subscriber
     await removeSessionSubscriber(sessionId);

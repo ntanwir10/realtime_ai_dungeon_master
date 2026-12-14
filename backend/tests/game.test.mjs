@@ -34,7 +34,12 @@ const fakeOpenAI = http.createServer((req, res) => {
       chatCalls++;
       const prompt = json.messages?.[0]?.content ?? "";
       const story = prompt.split("Story so far")[1]?.split(" now does:")[0] ?? "";
-      const reply = { id: "fake", object: "chat.completion", created: 0, model: "fake", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: `The DM recalls: ${story.trim()}` } }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } };
+      const narrative = `The DM recalls: ${story.trim()}`;
+      // Structured turn when asked for one: every turn moves the actor, costs 5 HP and gives a key
+      const content = json.response_format
+        ? JSON.stringify({ narrative, location: "The Dark Forest", hp_change: -5, items_gained: ["glowing red key"], items_lost: [] })
+        : narrative;
+      const reply = { id: "fake", object: "chat.completion", created: 0, model: "fake", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } };
       return setTimeout(() => res.end(JSON.stringify(reply)), 1500);
     }
     res.statusCode = 404;
@@ -72,9 +77,14 @@ async function createSession() {
   return res.json();
 }
 
-async function join(socket, sessionId) {
-  socket.emit("game:join", { sessionId });
-  return waitFor(socket, "game:joined");
+const newKey = () => `test-key-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+
+async function join(socket, sessionId, playerKey = newKey()) {
+  socket.emit("game:join", { sessionId, playerKey });
+  const joined = await waitFor(socket, "game:joined");
+  socket.playerKey = playerKey;
+  socket.playerId = joined.playerId;
+  return joined;
 }
 
 before(async () => {
@@ -123,11 +133,29 @@ test("a turn is broadcast to every player with who acted", async () => {
 
   host.emit("game:command", { command: "My name is Zorblax. I pocket a glowing red key." });
   const command = await waitFor(guest, "game:update", (d) => d.type === "command");
-  assert.equal(command.playerId, host.id);
+  assert.equal(command.playerId, host.playerId);
+  assert.notEqual(host.playerId, host.id, "player id is stable, not the socket id");
   assert.match(command.command, /Zorblax/);
   const narrative = await waitFor(guest, "game:update", (d) => d.type === "narrative");
-  assert.equal(narrative.playerId, host.id);
+  assert.equal(narrative.playerId, host.playerId);
   await waitFor(host, "game:update", (d) => d.type === "narrative");
+
+  // World state: the DM's changes are applied to the acting player and broadcast
+  const me = narrative.characters[host.playerId];
+  assert.deepEqual(me, { location: "The Dark Forest", hp: 95, inventory: ["glowing red key"] });
+  assert.equal(narrative.characters[guest.playerId].hp, 100, "other players are unchanged");
+  const stored = JSON.parse(await redis.hGet(`game:${session.sessionId}:characters`, host.playerId));
+  assert.deepEqual(stored, me);
+});
+
+test("reconnecting with the same key keeps your player id and character", async () => {
+  const again = await connect();
+  const joined = await join(again, session.sessionId, host.playerKey);
+  assert.equal(joined.playerId, host.playerId);
+  assert.equal(joined.characters[host.playerId].hp, 95);
+  again.close();
+  await sleep(300);
+  assert.equal(await redis.sIsMember(`game:${session.sessionId}:players`, host.playerId), 1, "closing a second tab doesn't remove the player");
 });
 
 test("the DM is given earlier turns", async () => {
@@ -141,6 +169,7 @@ test("late joiners get the history, and session keys expire", async () => {
   const late = await connect();
   const joined = await join(late, session.sessionId);
   assert.equal(joined.history.length, 4);
+  assert.equal(joined.history[0].playerId, host.playerId, "history uses stable player ids");
   assert.ok(joined.history.some((h) => h.playerId === "DM" && h.action === "narrative"));
   assert.ok((await redis.ttl(`game:${session.sessionId}:state`)) > 0);
   late.close();
@@ -176,7 +205,7 @@ test("switching sessions leaves the old room and player list", async () => {
   await redis.publish(`game:${session.sessionId}:updates`, JSON.stringify({ type: "narrative", narrative: "old-room-probe" }));
   await sleep(500);
   assert.ok(!mover.inbox.some((m) => m.data?.narrative === "old-room-probe"));
-  assert.equal(await redis.sIsMember(`game:${session.sessionId}:players`, mover.id), 0);
+  assert.equal(await redis.sIsMember(`game:${session.sessionId}:players`, mover.playerId), 0);
   mover.close();
 });
 

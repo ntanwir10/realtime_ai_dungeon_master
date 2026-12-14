@@ -2,8 +2,8 @@ services:
   redis:
     # Redis 8 includes the JSON module the lore store needs
     image: redis:8.2.12-bookworm
-    ports:
-      - "6379:6379"
+    # No published port: this Redis has no password, so only the backend (on the
+    # compose network) may reach it. deploy.sh checks it with redis-cli inside the container.
     volumes:
       - redis_data:/data
     restart: unless-stopped

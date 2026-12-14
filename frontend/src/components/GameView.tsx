@@ -15,6 +15,9 @@ import {
   Trash2,
   Sparkles,
   BookOpen,
+  Heart,
+  MapPin,
+  Package,
 } from "lucide-react";
 import StoryLog from "./StoryLog";
 import CommandInput from "./CommandInput";
@@ -62,11 +65,33 @@ const toEntry = (
     ? { playerId: "DM", command: "", narrative: text, timestamp }
     : {
         playerId:
-          playerId === socket?.id ? "You" : `Player ${playerId.slice(0, 4)}`,
+          playerId === myPlayerId ? "You" : `Player ${playerId.slice(0, 4)}`,
         command: "action",
         narrative: text,
         timestamp,
       };
+
+// A secret key per browser; the server turns it into a stable public player id, so you
+// stay the same player (and keep your character) across refreshes and reconnects.
+const PLAYER_KEY = "ai-dungeon-player-key";
+const getPlayerKey = () => {
+  let key = localStorage.getItem(PLAYER_KEY);
+  if (!key) {
+    // getRandomValues works on plain http too (randomUUID needs https or localhost)
+    key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+      b.toString(16).padStart(2, "0")
+    ).join("");
+    localStorage.setItem(PLAYER_KEY, key);
+  }
+  return key;
+};
+let myPlayerId = ""; // set from game:joined
+
+interface Character {
+  location: string;
+  hp: number;
+  inventory: string[];
+}
 
 interface GameViewProps {
   sessionId: string; // an existing session id, or "new" to create one
@@ -82,6 +107,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string>("");
   const [copied, setCopied] = useState(false);
+  const [characters, setCharacters] = useState<Record<string, Character>>({});
   const { showError, showSuccess, showInfo, showWarning } = useToast();
 
   // Create the socket once; socket.io itself retries up to 5 times
@@ -104,7 +130,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
     socket.on("disconnect", (reason) => {
       console.log("❌ Disconnected from server:", reason);
       setIsConnected(false);
-      // Our socket id changes on reconnect, so a pending reply would never match it
+      // A reply sent while we're disconnected never reaches us, so don't wait for it
       setIsLoading(false);
       setError("Connection lost. Attempting to reconnect...");
       showWarning("Connection lost. Attempting to reconnect...");
@@ -124,8 +150,15 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
 
     socket.on(
       "game:joined",
-      (data: { sessionId: string; playerId: string; history: HistoryEntry[] }) => {
+      (data: {
+        sessionId: string;
+        playerId: string;
+        history: HistoryEntry[];
+        characters?: Record<string, Character>;
+      }) => {
         console.log("✅ Joined session:", data.sessionId);
+        myPlayerId = data.playerId;
+        setCharacters(data.characters ?? {});
         // Replace rather than append, so rejoining after a reconnect doesn't duplicate
         setStory(
           (data.history ?? []).map((h) =>
@@ -143,6 +176,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
         playerId?: string;
         command?: string;
         narrative?: string;
+        characters?: Record<string, Character>;
         timestamp: number;
         error?: boolean;
       }) => {
@@ -155,6 +189,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
           setIsLoading(true);
         } else if (data.type === "narrative" && data.narrative) {
           append(toEntry("DM", "narrative", data.narrative, data.timestamp));
+          if (data.characters) setCharacters(data.characters);
           setIsLoading(false);
 
           if (data.error) {
@@ -219,7 +254,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
 
     if (sessionId) {
       window.history.replaceState({}, "", `?session=${sessionId}`);
-      socket.emit("game:join", { sessionId });
+      socket.emit("game:join", { sessionId, playerKey: getPlayerKey() });
       return;
     }
 
@@ -420,6 +455,44 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
                 </CardContent>
               </Card>
             </FadeInContainer>
+
+            {/* Party: each player's character (shared world state) */}
+            {Object.keys(characters).length > 0 && (
+              <FadeInContainer delay={350}>
+                <Card className="shadow-lg border-primary/10">
+                  <CardHeader>
+                    <CardTitle>Party</CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-4 text-sm">
+                    {Object.entries(characters).map(([id, character]) => (
+                      <div key={id} className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-medium">
+                            {id === myPlayerId ? "You" : `Player ${id.slice(0, 4)}`}
+                          </span>
+                          <Badge
+                            variant={character.hp > 30 ? "secondary" : "destructive"}
+                          >
+                            <Heart className="h-3 w-3 mr-1" />
+                            {character.hp}/100
+                          </Badge>
+                        </div>
+                        <p className="flex items-center text-muted-foreground">
+                          <MapPin className="h-3 w-3 mr-1 shrink-0" />
+                          {character.location}
+                        </p>
+                        <p className="flex items-center text-muted-foreground">
+                          <Package className="h-3 w-3 mr-1 shrink-0" />
+                          {character.inventory.length
+                            ? character.inventory.join(", ")
+                            : "Empty-handed"}
+                        </p>
+                      </div>
+                    ))}
+                  </CardContent>
+                </Card>
+              </FadeInContainer>
+            )}
 
             {/* Quick Commands */}
             <FadeInContainer delay={400}>
