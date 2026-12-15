@@ -631,22 +631,19 @@ export async function joinSession(
     }
 
     // Everyone in the session goes into each prompt, so cap how many are in at once. Counting
-    // only present players means fake keys can't fill a session for good. Someone already in
-    // (e.g. in another tab) always gets in.
-    // shortcut: check-then-add, so joins racing at the cap can overshoot it slightly (bounded by
-    // the per-IP join and socket limits)
+    // only present players means fake keys can't fill a session for good. Add and count in one
+    // step, then back out if over: of several joins racing for the last place, exactly one
+    // stays. Someone already in (e.g. in another tab) is never removed.
     const playersKey = `game:${sessionId}:players`;
-    const [isIn, count] = await client
+    const [added, count] = await client
       .multi()
-      .sIsMember(playersKey, playerId)
+      .sAdd(playersKey, playerId)
       .sCard(playersKey)
       .exec();
-    if (!Number(isIn) && Number(count) >= MAX_PLAYERS_PER_SESSION) {
+    if (Number(added) === 1 && Number(count) > MAX_PLAYERS_PER_SESSION) {
+      await client.sRem(playersKey, playerId);
       return "full";
     }
-
-    // Add player to session
-    await client.sAdd(`game:${sessionId}:players`, playerId);
     // New players start with a fresh character; returning players keep theirs
     await client.hSetNX(charactersKey(sessionId), playerId, JSON.stringify(NEW_CHARACTER));
     await touchSession(sessionId);

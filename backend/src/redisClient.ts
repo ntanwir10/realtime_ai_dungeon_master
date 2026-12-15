@@ -84,7 +84,7 @@ class RedisManager {
       await Promise.all([this.client.connect(), this.subscriber.connect()]);
       console.log("✅ All Redis connections established");
       this.startWatchdog(this.client, "client");
-      this.startWatchdog(this.subscriber, "subscriber", () => this.resubscribeAll());
+      this.startWatchdog(this.subscriber, "subscriber");
     } catch (error) {
       console.error("❌ Failed to connect to Redis:", error);
       throw new Error(
@@ -118,37 +118,21 @@ class RedisManager {
     return this.subscriber;
   }
 
-  // Channels are tracked here so they can be restored after a forced reconnect:
-  // destroy() clears node-redis's own subscription list.
-  private channels = new Map<string, (message: string) => void>();
-
+  // node-redis keeps each channel's listeners across destroy() and re-sends SUBSCRIBE on every
+  // connect, retrying by reconnecting until it succeeds, so the watchdog's forced reconnect
+  // needs no resubscribe step of its own
   async subscribe(channel: string, listener: (message: string) => void) {
     await this.subscriber.subscribe(channel, listener);
-    this.channels.set(channel, listener);
   }
 
   async unsubscribe(channel: string) {
-    this.channels.delete(channel);
     await this.subscriber.unsubscribe(channel);
-  }
-
-  private async resubscribeAll() {
-    for (const [channel, listener] of this.channels) {
-      // One failure must not leave the remaining sessions without updates
-      await this.subscriber
-        .subscribe(channel, listener)
-        .catch((error) => console.error(`❌ Failed to resubscribe to ${channel}:`, error));
-    }
   }
 
   // node-redis 5.8 can mark a client "ready" on a socket that already closed (seen when a
   // reconnect races a Redis shutdown) and then never reconnects, so every command hangs.
   // PING regularly; if a PING hangs, force a fresh connection.
-  private startWatchdog(
-    client: RedisClientType,
-    name: string,
-    afterReconnect?: () => Promise<void>
-  ) {
+  private startWatchdog(client: RedisClientType, name: string) {
     let checking = false;
     setInterval(async () => {
       // Not ready means node-redis is already reconnecting by itself
@@ -172,8 +156,7 @@ class RedisManager {
         );
         try {
           client.destroy(); // rejects the hung commands so their requests can fail
-          await client.connect(); // retries forever with reconnectStrategy
-          await afterReconnect?.();
+          await client.connect(); // retries forever with reconnectStrategy; resubscribes too
           console.log(`✅ Redis ${name} reconnected by the watchdog`);
         } catch (error) {
           console.error(`❌ Redis ${name} watchdog reconnect failed:`, error);

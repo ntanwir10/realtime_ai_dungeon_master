@@ -907,7 +907,7 @@ The frontend calls the API on its own origin; the Vite dev server (and nginx in 
 
 - The client reconnects indefinitely (backoff 1s up to 5s) and rejoins the same session.
 - The URL `?session=` is the source of truth, so a refresh or a shared link rejoins the session. `localStorage` holds only the player key, owner tokens, the last session id and the theme.
-- The backend recovers from Redis outages on its own: it reconnects forever, and a watchdog `PING`s both Redis connections and forces a fresh connection if one hangs.
+- The backend recovers from Redis outages on its own: it reconnects forever, and a watchdog `PING`s both Redis connections and forces a fresh connection if one hangs. Pub/sub subscriptions come back on every reconnect (node-redis re-sends them and keeps retrying until Redis accepts them).
 
 ## Development
 
