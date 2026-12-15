@@ -22,3 +22,9 @@ export function setOwnerToken(sessionId: string, token: string | null) {
   else delete tokens[sessionId];
   localStorage.setItem(OWNER_TOKENS_KEY, JSON.stringify(tokens));
 }
+
+// The last session this browser joined; the menu offers it as "Resume" while it's still active
+const LAST_SESSION_KEY = "ai-dungeon-last-session";
+export const getLastSession = () => localStorage.getItem(LAST_SESSION_KEY);
+export const setLastSession = (sessionId: string) =>
+  localStorage.setItem(LAST_SESSION_KEY, sessionId);

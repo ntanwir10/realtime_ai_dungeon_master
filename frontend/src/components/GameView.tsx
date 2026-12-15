@@ -24,7 +24,7 @@ import CommandInput from "./CommandInput";
 import { useToast } from "./useToast";
 import { LoadingSpinner } from "./LoadingSpinner";
 import { FadeInContainer } from "./AnimatedCard";
-import { setOwnerToken } from "../lib/utils";
+import { setLastSession, setOwnerToken } from "../lib/utils";
 
 // Empty = same origin (nginx in production, the Vite proxy in development)
 const API_URL = import.meta.env.VITE_API_URL || "";
@@ -158,6 +158,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
       }) => {
         console.log("✅ Joined session:", data.sessionId);
         myPlayerId = data.playerId;
+        setLastSession(data.sessionId);
         setCharacters(data.characters ?? {});
         // Replace rather than append, so rejoining after a reconnect doesn't duplicate
         setStory(

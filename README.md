@@ -48,7 +48,7 @@ This project showcases how Redis accelerates the future of AI by implementing se
 
 #### **1. Real-Time Feature Streaming for ML Workflows**
 
-- **Redis Streams (XADD, XRANGE)** capture every player action as immutable events
+- **Redis Streams (XADD, XREVRANGE)** capture every player action as immutable events
 - **Real-time event processing** feeds AI context for intelligent responses
 
 #### **2. Fast State Retrieval for Prompt Construction**
@@ -65,15 +65,15 @@ This project showcases how Redis accelerates the future of AI by implementing se
 #### **4. Advanced Redis Data Structures for AI Applications**
 
 - **Redis Sets** track active players in each session with `SADD`, `SREM`, `SCARD`
-- **Redis Keys** enable session discovery with pattern matching (`KEYS game:*:state`)
+- **Redis Sorted Set** `games:active` lists sessions by last activity for the session browser (`KEYS` runs only once, at startup, to rebuild it)
 - **Redis DEL** provides session cleanup and data management
-- **Redis JSON** powers semantic lore search with embeddings
+- **Redis JSON + Search** power semantic lore search: a vector index over the stored embeddings
 - **Redis Connection Management** with dual clients (main + subscriber) for optimal performance
 
 #### **5. Semantic Lore System for Enhanced AI Context**
 
 - **Redis JSON (JSON.SET, JSON.GET)** stores lore with embeddings
-- **Semantic similarity search**: cosine similarity computed in the app (not a RediSearch vector index)
+- **Semantic similarity search**: a RediSearch vector index (`idx:lore`, cosine) answers KNN queries inside Redis
 - **Multi-type lore management** (characters, locations, items, world rules, quests)
 - **Tag-based indexing** for efficient lore retrieval and categorization
 - **Contextual AI responses** that reference relevant lore based on player actions
@@ -108,7 +108,7 @@ This project showcases how Redis accelerates the future of AI through:
 - **Real-time multiplayer gaming** with instant state synchronization
 - **Semantic lore system** with AI-powered contextual responses
 - **Event streaming** for the game history
-- **Advanced Redis data structures** (Streams, Hashes, Sets, JSON) for optimal performance
+- **Advanced Redis data structures** (Streams, Hashes, Sets, Sorted Sets, JSON, vector search) for optimal performance
 - **Beyond simple chatbots** - creating truly interactive AI experiences
 
 ## Features
@@ -119,12 +119,12 @@ This project showcases how Redis accelerates the future of AI through:
 - **AI Dungeon Master**: Powered by OpenAI GPT models for dynamic storytelling
 - **Session Management**: Create and join game sessions via unique URLs
 - **Session Discovery**: Browse and join active sessions with player counts
-- **Session Persistence**: The URL `?session=` is the source of truth, so a refresh or shared link rejoins the session; `localStorage` holds the player key and owner tokens
+- **Session Persistence**: The URL `?session=` is the source of truth, so a refresh or shared link rejoins the session; `localStorage` holds the player key, owner tokens and the last session (offered as "Resume last adventure")
 - **Session Deletion**: Owner-only (the creating browser holds the owner token); idle sessions expire after 24 hours
 
 ### Redis-Powered Infrastructure
 
-- **Redis Streams (XADD, XRANGE)**: Immutable event logging for game history
+- **Redis Streams (XADD, XREVRANGE)**: Immutable event logging for game history
   - Captures every player action as immutable events
   - Keeps the session's turn log
   - Feeds AI context for intelligent responses
@@ -137,16 +137,15 @@ This project showcases how Redis accelerates the future of AI through:
   - Provides low-latency updates for immersive multiplayer experiences
 - **Redis Sets (SADD, SREM, SCARD)**: Player tracking and session management
   - Tracks active players in each session
-  - Enables session discovery with pattern matching
-- **Redis Keys (KEYS)**: Session discovery with pattern matching
-  - Enables session browser functionality
-  - Provides session cleanup and data management
+- **Redis Sorted Set (ZADD, ZRANGE, ZREMRANGEBYSCORE)**: Session discovery
+  - `games:active` holds session ids scored by last activity, read newest first by the session browser
+  - Sessions idle past the 24-hour TTL are dropped from it
 - **Redis DEL**: Session cleanup and data management
   - Removes all session data when deleting
   - Session keys also expire 24 hours after the last activity
-- **Redis JSON (JSON.SET, JSON.GET)**: Semantic lore system with embeddings
-  - Powers semantic lore search with embeddings
-  - Enables semantic similarity search using cosine similarity
+- **Redis JSON + Search (JSON.SET, JSON.GET, FT.SEARCH)**: Semantic lore system with embeddings
+  - Stores each lore entry and its embedding as a JSON document
+  - A vector index (`idx:lore`) finds the most similar entries by cosine distance
   - Provides multi-type lore management (characters, locations, items, world rules, quests)
   - Supports tag-based indexing for efficient lore retrieval and categorization
 
@@ -173,7 +172,7 @@ This project showcases how Redis accelerates the future of AI through:
 - **Health Monitoring**: Redis connection status and system health checks
 - **Rate Limiting**: Per-IP limits on REST calls, session creation, game commands and sockets; one AI call per session at a time
 - **Error Handling**: Graceful degradation with comprehensive error messages
-- **Environment Validation**: Pre-startup validation of all required services
+- **Environment Validation**: Checks the required variables (`REDIS_URL`, `OPENAI_API_KEY`, `PORT`) at startup
 - **Graceful Shutdown**: Proper cleanup of connections and resources
 
 ### User Experience
@@ -190,7 +189,7 @@ This project showcases how Redis accelerates the future of AI through:
 - **Player-Driven Narrative**: Collective actions influence the story
 - **Real-time Collaboration**: Shared storytelling experiences
 - **Event History**: Redis Streams log every command and DM reply
-- **Session Resume**: Refresh or a shared link rejoins the same session and character
+- **Session Resume**: Refresh or a shared link rejoins the same session and character, and the menu offers "Resume last adventure" while your last session is active
 - **Player Context Preservation**: Maintains context across reconnections
 - **Semantic Lore Search**: AI-powered contextual responses using embeddings
 - **Multi-type Lore Management**: Characters, locations, items, world rules, and quests
@@ -275,7 +274,7 @@ The application uses a **multi-container Docker setup** with nginx as a reverse 
 
 - **Frontend Container (nginx-based)**: Multi-stage build serving React app with API proxying
 - **Backend Container (Node.js)**: Express server with Socket.IO for real-time communication
-- **Redis Container**: In-memory data store with RedisJSON module for advanced features
+- **Redis Container**: Redis 8 with the JSON and Search modules (documents and the lore vector index)
 
 ## 🧠 Semantic Lore System
 
@@ -293,7 +292,7 @@ The application includes a sophisticated semantic lore system that enhances AI r
 
 - **Embedding Generation**: Uses OpenAI's text-embedding-3-small model
 - **Cosine Similarity**: Finds most relevant lore based on semantic similarity
-- **Contextual Retrieval**: Cosine similarity is computed in the app over the stored embeddings (no RediSearch vector index); the top 3 entries are injected into the prompt
+- **Contextual Retrieval**: A KNN query on the `idx:lore` vector index (FLAT, FLOAT32, 1536 dimensions, cosine) returns the nearest entries; the top 3 are injected into the prompt
 - **Default Lore**: 9 entries (world rules, characters, locations, items, a quest), created at startup if missing
 - **Tag-based Indexing**: Efficient categorization and filtering
 - **Multi-type Search**: Search across all lore types or filter by specific type
@@ -304,11 +303,12 @@ The application includes a sophisticated semantic lore system that enhances AI r
 - **JSON.GET**: Retrieves complete lore entries with all fields
 - **Type Indexing**: Uses Redis Sets for efficient type-based queries
 - **Tag Indexing**: Uses Redis Sets for tag-based filtering
-- **Pattern Matching**: Uses KEYS for flexible lore discovery
+- **Vector Index**: `FT.CREATE idx:lore` over `lore:*` JSON documents (a VECTOR field on `$.embedding`, a TAG on `$.type`), created at startup; `FT.SEARCH` serves both KNN lookups and the full lore list
 
 ### Contextual AI Enhancement
 
 - **Automatic Lore Selection**: AI responses include relevant lore context
+- **Model**: `gpt-4o-mini` with a JSON-schema reply: the narrative plus the acting player's location, HP change and items gained or lost, which update their character
 - **Dynamic Storytelling**: Lore influences narrative generation
 - **Consistent World Building**: Maintains lore consistency across sessions
 - **Player-Driven Discovery**: Lore reveals based on player actions
@@ -316,7 +316,7 @@ The application includes a sophisticated semantic lore system that enhances AI r
 ## Prerequisites
 
 - Node.js 20.19+ (22 recommended; Vite 7 needs 20.19+)
-- Redis 8 (includes the JSON module) or Redis Stack
+- Redis 8 (includes the JSON and Search modules) or Redis Stack
 - OpenAI API Key
 
 ## Quick Start
@@ -343,7 +343,7 @@ docker-compose up --build
 
 **What this starts:**
 
-- ✅ **Redis** with RedisJSON module (port 6379)
+- ✅ **Redis** 8 with the JSON and Search modules (port 6379)
 - ✅ **Backend** Node.js server (port 3001)
 - ✅ **Frontend** React app with nginx (port 5173)
 - ✅ **All networking** between containers
@@ -363,7 +363,7 @@ cp backend/.env.example backend/.env
 cd backend && npm install
 cd ../frontend && npm install
 
-# 4. Start Redis with RedisJSON
+# 4. Start Redis 8 (includes the JSON and Search modules)
 docker run -d -p 6379:6379 redis:8.2.12-bookworm
 
 # 5. Start the Application
@@ -408,10 +408,10 @@ docker-compose restart backend
 ### **Redis Container**
 
 - **Port**: 6379
-- **Image**: `redis:8.2.12-bookworm` (Redis 8 includes the JSON module)
-- **Purpose**: Database with RedisJSON module
+- **Image**: `redis:8.2.12-bookworm` (Redis 8 includes the JSON and Search modules)
+- **Purpose**: Database, event log, pub/sub and the lore vector index
 - **Data**: Game sessions, events, lore, player tracking
-- **Features**: JSON storage, streams, pub/sub
+- **Features**: JSON storage, vector search, streams, pub/sub
 
 ### **Backend Container**
 
@@ -447,7 +447,7 @@ The application uses a **truly OS-agnostic multi-container Docker setup** that a
 graph TD
     subgraph "Docker Containers"
         A[Frontend Container<br/>nginx + React<br/>Port 5173] --> B[Backend Container<br/>Node.js + TypeScript<br/>Port 3001]
-        B --> C[Redis Container<br/>RedisJSON<br/>Port 6379]
+        B --> C[Redis Container<br/>JSON + Search<br/>Port 6379]
     end
     
     subgraph "Platform Support"
@@ -481,7 +481,7 @@ graph TD
 
 ##### **Redis Container:**
 
-- **Port 6379**: In-memory data store with RedisJSON module
+- **Port 6379**: Redis 8 with the JSON and Search modules
 - **Session storage**: Game state and player data
 - **Event streaming**: Real-time updates via Redis Streams
 - **Lore system**: Semantic search with embeddings
@@ -512,7 +512,7 @@ docker buildx bake backend-all
 docker buildx bake frontend-all
 
 # Build for specific platforms
-docker buildx build --platform linux/amd64,linux/arm64 .
+docker buildx build --platform linux/amd64,linux/arm64 ./backend
 ```
 
 #### **Option 3: Manual Platform-Specific Builds**
@@ -532,14 +532,14 @@ docker buildx build --platform linux/arm64 -t ai-dungeon-frontend ./frontend
 - **Automatic platform detection**: No fixed platform specifications
 - **Service orchestration**: Redis, Backend, Frontend
 - **Volume management**: Persistent Redis data
-- **Health checks**: Built-in monitoring
+- **Health checks**: Only the backend image's own `HEALTHCHECK`; this file defines none
 
 #### **docker-compose.prod.yml (Production)**
 
 - **Production optimizations**: Health checks, restart policies
 - **Only nginx is the public entry point (port 5173)**: it proxies `/api` and `/socket.io` to the backend; the backend and Redis ports are not published
 - **Settings**: `cp backend/.env.production.example backend/.env.production`, then set `OPENAI_API_KEY` (and optionally `ADMIN_TOKEN`). `backend/.env.production` is gitignored so the real key is never committed
-- **Deploy**: `docker compose -f docker-compose.prod.yml up -d --build` or `scripts/deploy.sh`
+- **Deploy**: `docker compose -f docker-compose.prod.yml up -d --build` or `scripts/deploy.sh`. The script checks the OpenAI key with a free call before it stops anything, and fails if lore wasn't seeded
 - **Service dependencies**: Proper startup order
 
 #### **docker-bake.hcl (Multi-Platform)**
@@ -656,7 +656,7 @@ docker-compose exec backend sh
 
 ### REST API Endpoints
 
-Error bodies always have the form `{ "success": false, "message": "...", "timestamp": ... }`. Malformed JSON bodies return `400`.
+Error bodies have the form `{ "success": false, "message": "..." }`, usually with a `timestamp`; rate-limit responses add `retryAfter`. Malformed JSON bodies return `400`, and bodies over 100 KB return `413`.
 
 #### **Game Session Management**
 
@@ -788,7 +788,7 @@ The application uses Socket.IO for real-time communication. All events are prefi
 { "sessionId": "abc123def4", "playerKey": "<secret random key>" }
 ```
 
-- `playerKey` is optional. The browser generates it, keeps it in `localStorage`, and the server derives a stable public `playerId` from it (SHA-256, first 16 hex characters). A player therefore keeps their id and character across refreshes and reconnects. Without a key the socket id is used.
+- `playerKey` is optional. The browser generates it, keeps it in `localStorage`, and the server derives a stable public `playerId` from it (SHA-256, first 16 hex characters). A player therefore keeps their id and character across refreshes and reconnects. Without a key, or with one that isn't 16–100 characters, the socket id is used.
 - The server replies with `game:joined` (below), or `game:error`:
   - `{ "message": "Session ID is required" }`
   - `{ "message": "Session not found or inactive", "code": "SESSION_NOT_FOUND" }`
@@ -875,6 +875,7 @@ Then the DM's answer:
 - `400` - bad request (for example malformed JSON, missing lore fields)
 - `403` - missing or wrong owner or admin token
 - `404` - session not found
+- `413` - request body over 100 KB
 - `429` - REST rate limit exceeded
 - `500` - internal server error
 - `503` - health check failure
@@ -887,6 +888,7 @@ If the AI fails, players receive a single fallback narrative flagged with `error
 
 - Session delete is owner-only (`X-Owner-Token`); lore editing is admin-only (`ADMIN_TOKEN`, disabled when unset).
 - Per-IP limits: REST (see above), 5 session creations per 5 minutes, 20 game commands per minute, and at most 20 concurrent sockets per IP.
+- JSON request bodies are capped at 100 KB.
 - CORS: `FRONTEND_URL` can add an extra allowed origin.
 - React escapes all rendered text, and no HTML is rendered from user or model input.
 - No secrets are baked into the Docker images (`.dockerignore` excludes `.env*`; compose passes them at runtime).
@@ -901,7 +903,7 @@ The frontend calls the API on its own origin; the Vite dev server (and nginx in 
 **Reconnection Behavior:**
 
 - The client reconnects indefinitely (backoff 1s up to 5s) and rejoins the same session.
-- The URL `?session=` is the source of truth, so a refresh or a shared link rejoins the session. `localStorage` holds only the player key and owner tokens.
+- The URL `?session=` is the source of truth, so a refresh or a shared link rejoins the session. `localStorage` holds only the player key, owner tokens, the last session id and the theme.
 - The backend recovers from Redis outages on its own: it reconnects forever, and a watchdog `PING`s both Redis connections and forces a fresh connection if one hangs.
 
 ## Development
@@ -913,7 +915,7 @@ cd backend
 npm run dev            # Start development server (tsx)
 npm run build          # Compile TypeScript to dist/
 npm start              # Run the compiled server
-npm test               # 11 end-to-end tests (real backend, Redis with JSON, fake OpenAI)
+npm test               # 11 end-to-end tests (real backend, Redis with JSON + Search on port 6380, fake OpenAI)
 npm run test:phase1    # Redis smoke test
 npm run test:complete  # Opt-in live OpenAI check
 ```
@@ -948,7 +950,9 @@ realtime_ai_dungeon_master/
 │   │   └── game.test.mjs          # End-to-end tests
 │   ├── Dockerfile                 # Backend container configuration
 │   ├── tsconfig.json              # TypeScript configuration
-│   ├── .env.example               # Environment variables template
+│   ├── .env.example               # Environment variables template (development)
+│   ├── .env.production.example    # Template for docker-compose.prod.yml
+│   ├── .dockerignore              # Keeps .env files out of the image
 │   └── package.json
 ├── frontend/
 │   ├── src/
@@ -958,20 +962,29 @@ realtime_ai_dungeon_master/
 │   │   │   ├── StoryLog.tsx       # Story display component
 │   │   │   ├── LandingPage.tsx    # Session management UI
 │   │   │   ├── ErrorBoundary.tsx  # Error handling component
+│   │   │   ├── AnimatedCard.tsx   # Animated card wrapper
+│   │   │   ├── LoadingSpinner.tsx # Loading indicator
+│   │   │   ├── Toast.tsx          # Toast component
 │   │   │   ├── ToastProvider.tsx  # Toast notifications
+│   │   │   ├── useToast.ts        # Toast hook
 │   │   │   ├── theme-provider.tsx # Theme management
 │   │   │   └── theme-toggle.tsx   # Theme toggle component
-│   │   ├── @/components/ui/       # Reusable UI components
+│   │   ├── lib/
+│   │   │   └── utils.ts           # Class names, owner tokens and last session in localStorage
 │   │   ├── types/
 │   │   │   └── toast.ts           # Toast type definitions
 │   │   ├── App.tsx                # Main application component
 │   │   ├── main.tsx               # Application entry point
 │   │   ├── index.css              # Global styles
 │   │   └── App.css                # App-specific styles
+│   ├── @/components/ui/           # shadcn UI components (Vite aliases `@` to this folder)
 │   ├── public/                    # Static assets
+│   ├── index.html                 # Vite entry page
+│   ├── components.json            # shadcn configuration
+│   ├── .dockerignore              # Keeps node_modules and dist out of the build context
 │   ├── Dockerfile                 # Frontend container configuration
 │   ├── nginx.conf                 # Nginx configuration for production
-│   ├── tsconfig.json              # TypeScript configuration
+│   ├── tsconfig*.json             # TypeScript configuration (app and node)
 │   ├── vite.config.ts             # Vite configuration
 │   ├── tailwind.config.js         # Tailwind CSS configuration
 │   ├── postcss.config.js          # PostCSS configuration
@@ -1021,11 +1034,12 @@ realtime_ai_dungeon_master/
   - JSON messages with narrative content
   - Broadcast to all players in the session
 
-### Session Discovery
+### Session Discovery (Sorted Set)
 
-- Uses `KEYS game:*:state` to find all active sessions
-- Pattern matching for session discovery
-- Enables session browser functionality
+- `games:active` - session ids scored by last activity
+  - The session browser reads it newest first (`ZRANGE ... REV`)
+  - Entries idle past the 24-hour TTL are removed (`ZREMRANGEBYSCORE`)
+  - Rebuilt once at startup from `KEYS game:*:state`
 
 ### Data Management
 
@@ -1041,13 +1055,14 @@ realtime_ai_dungeon_master/
   - `type`: Lore type (character, location, item, world_rule, quest)
   - `title`: Lore title
   - `content`: Detailed lore content
-  - `embedding`: Embedding vector; similarity is computed in the app (no RediSearch vector index)
+  - `embedding`: 1536-float embedding vector, searched through the `idx:lore` vector index
   - `tags`: Array of tags for categorization
   - `created_at`: Timestamp when lore was created
   - `updated_at`: Timestamp when lore was last updated
 
-### Lore Indexing (Sets)
+### Lore Indexing (Sets and a vector index)
 
+- `idx:lore` - RediSearch index on `lore:*` JSON documents: `$.embedding` as a FLAT FLOAT32 1536-dimension cosine VECTOR, `$.type` as a TAG
 - `lore:type:{type}` - Index of lore entries by type
   - Uses `SADD` to add lore IDs to type index
   - Uses `SMEMBERS` to get all lore of a specific type
@@ -1061,7 +1076,7 @@ realtime_ai_dungeon_master/
 
 ```bash
 # Connect to Docker Redis (if using docker-compose)
-docker exec -it $(docker ps -q --filter "ancestor=redis") redis-cli
+docker compose exec redis redis-cli
 
 # Connect to local Redis
 redis-cli
@@ -1102,8 +1117,8 @@ JSON.GET test
 ### Game Session Commands
 
 ```bash
-# List all active sessions
-KEYS game:*:state
+# List active sessions, newest first (what the session browser reads)
+ZRANGE games:active 0 -1 REV WITHSCORES
 
 # Get session details
 HGETALL game:abc123def4:state
@@ -1178,10 +1193,10 @@ XREVRANGE game:97oZyf91Wr:events + - COUNT 1
 
 ```bash
 # 1. Connect to Redis
-docker exec -it $(docker ps -q --filter "ancestor=redis") redis-cli
+docker compose exec redis redis-cli
 
 # 2. See active sessions
-KEYS game:*:state
+ZRANGE games:active 0 -1 REV WITHSCORES
 
 # 3. Get session details
 HGETALL game:abc123def4:state
@@ -1193,7 +1208,7 @@ XRANGE game:abc123def4:events - + COUNT 5
 SMEMBERS game:abc123def4:players
 
 # 6. See lore entries
-KEYS lore:*
+FT.SEARCH idx:lore * RETURN 2 $.title $.type
 
 # 7. View specific lore
 JSON.GET lore:world_rule_1703123456789_abc123
@@ -1265,7 +1280,7 @@ redis-cli KEYS "lore:*"
 
 | Command                       | Purpose             | Example                 |
 | ----------------------------- | ------------------- | ----------------------- |
-| `KEYS game:*:state`           | List all sessions   | `game:97oZyf91Wr:state` |
+| `ZRANGE games:active 0 -1 REV` | List active sessions | Newest first           |
 | `HGETALL game:{id}:state`     | Get session details | Status, timestamps      |
 | `HGET game:{id}:state status` | Get session status  | "active" or "ended"     |
 
@@ -1299,7 +1314,7 @@ redis-cli KEYS "lore:*"
 
 | Command           | Purpose        | Example                         |
 | ----------------- | -------------- | ------------------------------- |
-| `DEL game:{id}:*` | Delete session | Remove all session data         |
+| `DEL game:{id}:state game:{id}:events game:{id}:players game:{id}:characters` | Delete session | `DEL` doesn't expand `*`; also `ZREM games:active {id}` |
 | `FLUSHALL`        | Clear all data | **DANGER** - removes everything |
 | `KEYS "*"`        | List all keys  | See entire database             |
 
@@ -1307,7 +1322,7 @@ redis-cli KEYS "lore:*"
 
 ### Backend (.env)
 
-Only these variables are read:
+Only these variables are read. `REDIS_URL` (must start with `redis://` or `rediss://`), `OPENAI_API_KEY` and `PORT` are required:
 
 ```env
 REDIS_URL=redis://localhost:6379
@@ -1356,10 +1371,11 @@ docker-compose logs
 redis-cli PING
 
 # Check Redis logs
-docker logs $(docker ps -q --filter "ancestor=redis")
+docker compose logs redis
 
-# Test RedisJSON module
+# Check the JSON and Search modules are loaded
 redis-cli JSON.SET test $ '{"hello": "world"}'
+redis-cli FT._LIST    # should list idx:lore once the backend has started
 ```
 
 #### **Backend Won't Start**
@@ -1385,18 +1401,18 @@ lsof -ti:5173
 docker-compose logs frontend
 
 # Test nginx configuration
-docker exec -it $(docker ps -q --filter "ancestor=realtime-ai-dungeon-master-frontend") nginx -t
+docker compose exec frontend nginx -t
 ```
 
 ### Lore System Issues
 
 ```bash
-# Test RedisJSON functionality
-redis-cli JSON.SET lore:test $ '{"id": "test", "type": "test", "title": "Test"}'
-redis-cli JSON.GET lore:test
+# Test RedisJSON (not under lore:, or the index would list it as lore)
+redis-cli JSON.SET test:json $ '{"title": "Test"}'
+redis-cli JSON.GET test:json
 
-# Check if lore entries exist
-KEYS lore:*
+# Check the vector index exists and how many entries it holds
+redis-cli FT.INFO idx:lore | grep -A1 num_docs
 
 # Verify lore type indexing
 SMEMBERS lore:type:world_rule

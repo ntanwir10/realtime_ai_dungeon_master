@@ -118,8 +118,8 @@ app.use(
 
 // Middleware
 app.use(generalLimiter);
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+// Every endpoint takes small JSON bodies; none takes form data
+app.use(express.json({ limit: "100kb" }));
 
 // Request logging middleware
 app.use((req: Request, res: Response, next: NextFunction) => {

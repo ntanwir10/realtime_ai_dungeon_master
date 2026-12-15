@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { ThemeToggle } from "./theme-toggle";
 import { useToast } from "./useToast";
-import { getOwnerTokens, setOwnerToken } from "../lib/utils";
+import { getLastSession, getOwnerTokens, setOwnerToken } from "../lib/utils";
 import {
   Sparkles,
   ArrowRight,
@@ -37,6 +37,8 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
   const [searchTerm, setSearchTerm] = useState("");
   const { showSuccess, showError } = useToast();
   const ownerTokens = getOwnerTokens();
+  const lastSession = getLastSession();
+  const canResume = sessions.some((s) => s.sessionId === lastSession);
 
   const handleJoinSession = (sessionId: string) => {
     onJoinSession(sessionId);
@@ -134,7 +136,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
       step: "1",
       title: "Create or Join",
       description:
-        "Start a new adventure or join an existing one with a session ID.",
+        "Start a new adventure, or join one from the list or an invite link.",
     },
     {
       step: "2",
@@ -192,6 +194,16 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
               Start New Adventure
               <ArrowRight className="ml-2 h-5 w-5" />
             </Button>
+            {canResume && lastSession && (
+              <Button
+                size="lg"
+                variant="outline"
+                onClick={() => handleJoinSession(lastSession)}
+                className="text-lg px-8"
+              >
+                Resume last adventure
+              </Button>
+            )}
             <Badge variant="secondary" className="text-lg px-4 py-2">
               <Sparkles className="mr-2 h-4 w-4" />
               Powered by AI
@@ -364,7 +376,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                 <div className="flex items-start space-x-2">
                   <CheckCircle className="h-4 w-4 text-green-500 mt-1 flex-shrink-0" />
                   <p className="text-sm">
-                    Share session IDs with friends to play together
+                    Copy the invite link in a game to play with friends
                   </p>
                 </div>
                 <div className="flex items-start space-x-2">

@@ -12,7 +12,6 @@ YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
 # Configuration
-PROJECT_NAME="ai-dungeon-master"
 COMPOSE_FILE="docker-compose.prod.yml"
 
 echo -e "${GREEN}🚀 Starting AI Dungeon Master deployment...${NC}"
@@ -40,10 +39,17 @@ if grep -qE '^OPENAI_API_KEY=(your_openai_api_key_here)?$' backend/.env.producti
     exit 1
 fi
 
-# Create necessary directories
-echo -e "${YELLOW}📁 Creating necessary directories...${NC}"
-mkdir -p logs
-mkdir -p nginx/ssl
+# A wrong key still deploys "healthy", just with no lore and no AI, so check it before
+# touching the running deployment. Listing models is free; the header goes via stdin, not argv.
+OPENAI_KEY=$(sed -n 's/^OPENAI_API_KEY=//p' backend/.env.production | tail -1 | tr -d "\"'\r")
+KEY_STATUS=$(printf 'Authorization: Bearer %s\n' "$OPENAI_KEY" |
+    curl -s -o /dev/null -w '%{http_code}' --max-time 15 -H @- https://api.openai.com/v1/models) || true
+unset OPENAI_KEY
+if [ "$KEY_STATUS" != "200" ]; then
+    echo -e "${RED}❌ OpenAI did not accept OPENAI_API_KEY in backend/.env.production (HTTP $KEY_STATUS; 000 = unreachable).${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✅ OpenAI key accepted${NC}"
 
 # Build and start services
 echo -e "${YELLOW}🔨 Building and starting services...${NC}"
@@ -79,6 +85,15 @@ if curl -f http://localhost:5173 > /dev/null 2>&1; then
     echo -e "${GREEN}✅ Frontend is healthy${NC}"
 else
     echo -e "${RED}❌ Frontend is not healthy${NC}"
+    exit 1
+fi
+
+# The backend seeds lore with OpenAI embeddings before it starts listening, so it's done by now;
+# none means seeding failed (e.g. a key with no quota left)
+if curl -fsS http://localhost:5173/api/lore 2>/dev/null | grep -q '"title"'; then
+    echo -e "${GREEN}✅ Lore is seeded${NC}"
+else
+    echo -e "${RED}❌ No lore: seeding failed. See: docker-compose -f $COMPOSE_FILE logs backend${NC}"
     exit 1
 fi
 

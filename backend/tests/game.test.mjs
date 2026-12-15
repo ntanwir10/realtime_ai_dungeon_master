@@ -243,7 +243,10 @@ test("lore: POST needs the admin token, GET hides embeddings", async () => {
   const created = await post(`Bearer ${ADMIN_TOKEN}`);
   assert.equal(created.status, 201);
   const { id } = await created.json();
-  const all = await (await fetch(`${BASE}/api/lore`)).text();
+  const res = await fetch(`${BASE}/api/lore`);
+  assert.equal(res.status, 200);
+  const all = await res.text();
+  assert.match(all, /Test Pebble/);
   assert.doesNotMatch(all, /embedding/);
   await redis.del(`lore:${id}`);
   await redis.sRem("lore:type:item", id);
@@ -253,6 +256,8 @@ test("lore: POST needs the admin token, GET hides embeddings", async () => {
 test("malformed JSON is a 400 and health reports both Redis connections", async () => {
   const bad = await fetch(`${BASE}/api/game`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{bad" });
   assert.equal(bad.status, 400);
+  const big = await fetch(`${BASE}/api/lore`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: "x".repeat(200_000) }) });
+  assert.equal(big.status, 413);
   const health = await (await fetch(`${BASE}/api/health`)).json();
   assert.equal(health.status, "healthy");
   assert.equal(health.redisSubscriber, "connected");
