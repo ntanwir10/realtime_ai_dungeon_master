@@ -1,5 +1,5 @@
-# Build stage
-FROM node:18-alpine AS builder
+# Build stage (Vite 7 needs Node 20.19+)
+FROM node:22.23.1-slim AS builder
 
 WORKDIR /app
 

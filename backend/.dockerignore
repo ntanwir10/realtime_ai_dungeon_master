@@ -1,0 +1,10 @@
+# Secrets: compose passes env files at runtime, so they must never be baked into the image
+.env
+.env.*
+!.env.example
+
+# Host builds: the image installs its own Linux node_modules
+node_modules
+dist
+test-dist
+*.log

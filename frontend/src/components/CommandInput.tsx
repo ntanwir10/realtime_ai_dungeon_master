@@ -28,9 +28,15 @@ function CommandInput({ onCommand, disabled = false }: CommandInputProps) {
           onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCommand(e.target.value)}
           placeholder="What do you do? (e.g., 'explore the cave', 'talk to the merchant')"
           disabled={disabled}
+          maxLength={500}
+          aria-label="Your action"
           className="flex-1"
         />
-        <Button type="submit" disabled={disabled || !command.trim()}>
+        <Button
+          type="submit"
+          disabled={disabled || !command.trim()}
+          aria-label="Send action"
+        >
           {disabled ? (
             <Loader2 className="h-4 w-4 animate-spin" />
           ) : (

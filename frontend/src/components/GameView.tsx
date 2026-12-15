@@ -15,24 +15,29 @@ import {
   Trash2,
   Sparkles,
   BookOpen,
+  Heart,
+  MapPin,
+  Package,
 } from "lucide-react";
 import StoryLog from "./StoryLog";
 import CommandInput from "./CommandInput";
-import { useToast } from "./ToastProvider";
+import { useToast } from "./useToast";
 import { LoadingSpinner } from "./LoadingSpinner";
 import { FadeInContainer } from "./AnimatedCard";
+import { setLastSession, setOwnerToken } from "../lib/utils";
+
+// Empty = same origin (nginx in production, the Vite proxy in development)
+const API_URL = import.meta.env.VITE_API_URL || "";
 
 // Socket connection with retry logic
 let socket: Socket;
 
 const createSocket = (): Socket => {
-  const socketUrl = import.meta.env.VITE_API_URL || "http://localhost:3001";
-  return io(socketUrl, {
-    reconnection: true,
-    reconnectionAttempts: 5,
-    reconnectionDelay: 1000,
-    timeout: 20000,
-  });
+  // Keep retrying (backoff 1s up to socket.io's 5s cap) so players recover from a
+  // backend restart without refreshing; the socket is created once per GameView.
+  const options = { reconnection: true, reconnectionDelay: 1000, timeout: 20000 };
+  // io("") would build a broken "http://" URL, so omit the URL for same origin
+  return API_URL ? io(API_URL, options) : io(options);
 };
 
 interface GameUpdate {
@@ -42,63 +47,126 @@ interface GameUpdate {
   timestamp?: number;
 }
 
-function GameView() {
+interface HistoryEntry {
+  playerId: string;
+  action: string;
+  text: string;
+  timestamp: number;
+}
+
+// Turns a logged or broadcast action into a story-log entry
+const toEntry = (
+  playerId: string,
+  action: string,
+  text: string,
+  timestamp?: number
+): GameUpdate =>
+  action === "narrative"
+    ? { playerId: "DM", command: "", narrative: text, timestamp }
+    : {
+        playerId:
+          playerId === myPlayerId ? "You" : `Player ${playerId.slice(0, 4)}`,
+        command: "action",
+        narrative: text,
+        timestamp,
+      };
+
+// A secret key per browser; the server turns it into a stable public player id, so you
+// stay the same player (and keep your character) across refreshes and reconnects.
+const PLAYER_KEY = "ai-dungeon-player-key";
+const getPlayerKey = () => {
+  let key = localStorage.getItem(PLAYER_KEY);
+  if (!key) {
+    // getRandomValues works on plain http too (randomUUID needs https or localhost)
+    key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+      b.toString(16).padStart(2, "0")
+    ).join("");
+    localStorage.setItem(PLAYER_KEY, key);
+  }
+  return key;
+};
+let myPlayerId = ""; // set from game:joined
+
+interface Character {
+  location: string;
+  hp: number;
+  inventory: string[];
+}
+
+interface GameViewProps {
+  sessionId: string; // an existing session id, or "new" to create one
+  onExit: () => void;
+}
+
+function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
   const [story, setStory] = useState<GameUpdate[]>([]);
-  const [sessionId, setSessionId] = useState<string>("");
+  const [sessionId, setSessionId] = useState(
+    requestedSession === "new" ? "" : requestedSession
+  );
   const [isConnected, setIsConnected] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string>("");
   const [copied, setCopied] = useState(false);
-  const [connectionRetries, setConnectionRetries] = useState(0);
+  const [characters, setCharacters] = useState<Record<string, Character>>({});
   const { showError, showSuccess, showInfo, showWarning } = useToast();
 
-  // Initialize socket connection
+  // Create the socket once; socket.io itself retries up to 5 times
   useEffect(() => {
     socket = createSocket();
+    let retries = 0;
+    // Keep only the last 50 entries to prevent memory issues
+    const append = (entry: GameUpdate) =>
+      setStory((prevStory) => [...prevStory, entry].slice(-50));
 
     // Socket event handlers with comprehensive error handling
     socket.on("connect", () => {
       console.log("✅ Connected to server");
+      retries = 0;
       setIsConnected(true);
       setError("");
-      setConnectionRetries(0);
       showSuccess("Connected to game server");
     });
 
     socket.on("disconnect", (reason) => {
       console.log("❌ Disconnected from server:", reason);
       setIsConnected(false);
+      // A reply sent while we're disconnected never reaches us, so don't wait for it
+      setIsLoading(false);
       setError("Connection lost. Attempting to reconnect...");
       showWarning("Connection lost. Attempting to reconnect...");
     });
 
+    // One status banner (the error card) instead of a toast per retry
     socket.on("connect_error", (error) => {
       console.error("❌ Connection error:", error);
-      setConnectionRetries((prev) => prev + 1);
-      const errorMessage = `Connection failed: ${
-        error.message || "Unknown error"
-      }. Retry ${connectionRetries + 1}/5`;
+      retries += 1;
+      // socket.active is false when the server refused us (e.g. too many connections): no auto-retry then
+      const errorMessage = socket.active
+        ? `Can't reach the game server (${error.message || "unknown error"}). Retrying… attempt ${retries}`
+        : `Connection refused: ${error.message || "unknown error"}`;
       setError(errorMessage);
-      showError(errorMessage);
-    });
-
-    socket.on("reconnect", (attemptNumber) => {
-      console.log("✅ Reconnected after", attemptNumber, "attempts");
-      setIsConnected(true);
-      setError("");
-      showSuccess("Reconnected to server");
-    });
-
-    socket.on("reconnect_failed", () => {
-      console.error("❌ Reconnection failed");
-      setError("Failed to reconnect. Please refresh the page.");
-      showError("Failed to reconnect. Please refresh the page.");
+      if (retries === 1 || !socket.active) showError(errorMessage);
     });
 
     socket.on(
       "game:joined",
-      (data: { sessionId: string; playerId: string; timestamp: number }) => {
+      (data: {
+        sessionId: string;
+        playerId: string;
+        history: HistoryEntry[];
+        characters?: Record<string, Character>;
+      }) => {
         console.log("✅ Joined session:", data.sessionId);
+        myPlayerId = data.playerId;
+        setLastSession(data.sessionId);
+        setError("");
+        setCharacters(data.characters ?? {});
+        // Replace rather than append, so rejoining after a reconnect doesn't duplicate
+        setStory(
+          (data.history ?? []).map((h) =>
+            toEntry(h.playerId, h.action, h.text, h.timestamp)
+          )
+        );
         showSuccess("Joined game session successfully");
       }
     );
@@ -107,25 +175,25 @@ function GameView() {
       "game:update",
       (data: {
         type: string;
+        playerId?: string;
+        command?: string;
         narrative?: string;
+        characters?: Record<string, Character>;
         timestamp: number;
         error?: boolean;
       }) => {
-        if (data.type === "narrative" && data.narrative) {
-          setStory((prevStory) => {
-            const newStory = [
-              ...prevStory,
-              {
-                playerId: "AI",
-                command: "AI Response",
-                narrative: data.narrative!,
-                timestamp: data.timestamp,
-              },
-            ];
-            // Keep only the last 50 entries to prevent memory issues
-            return newStory.slice(-50);
-          });
+        // The server runs one AI call per session at a time, so anyone's command
+        // makes everyone wait, and any DM reply ends the wait
+        if (data.type === "command" && data.command) {
+          append(
+            toEntry(data.playerId || "", "command", data.command, data.timestamp)
+          );
+          setIsLoading(true);
+        } else if (data.type === "narrative" && data.narrative) {
+          append(toEntry("DM", "narrative", data.narrative, data.timestamp));
+          if (data.characters) setCharacters(data.characters);
           setIsLoading(false);
+          setError(""); // e.g. a "DM is busy" notice is stale once the DM has answered
 
           if (data.error) {
             showWarning("AI response may be incomplete due to an error");
@@ -137,17 +205,11 @@ function GameView() {
     socket.on(
       "game:player_joined",
       (data: { playerId: string; sessionId: string; timestamp: number }) => {
-        setStory((prevStory) => {
-          const newStory = [
-            ...prevStory,
-            {
-              playerId: "System",
-              command: "Player Joined",
-              narrative: `A new player has joined the adventure!`,
-              timestamp: data.timestamp,
-            },
-          ];
-          return newStory.slice(-50);
+        append({
+          playerId: "System",
+          command: "Player Joined",
+          narrative: `A new player has joined the adventure!`,
+          timestamp: data.timestamp,
         });
         showInfo("A new player joined the session");
       }
@@ -156,145 +218,80 @@ function GameView() {
     socket.on(
       "game:player_left",
       (data: { playerId: string; sessionId: string; timestamp: number }) => {
-        setStory((prevStory) => {
-          const newStory = [
-            ...prevStory,
-            {
-              playerId: "System",
-              command: "Player Left",
-              narrative: `A player has left the adventure.`,
-              timestamp: data.timestamp,
-            },
-          ];
-          return newStory.slice(-50);
+        append({
+          playerId: "System",
+          command: "Player Left",
+          narrative: `A player has left the adventure.`,
+          timestamp: data.timestamp,
         });
         showInfo("A player left the session");
       }
     );
 
-    socket.on("game:error", (data: { message: string; timestamp: number }) => {
-      console.error("❌ Game error:", data.message);
-      setError(data.message);
-      setIsLoading(false);
-      showError(data.message);
+    socket.on("game:session_deleted", () => {
+      showError("This session was deleted");
+      onExit();
     });
 
-    // Cleanup function
+    socket.on(
+      "game:error",
+      (data: { message: string; code?: string; timestamp: number }) => {
+        console.error("❌ Game error:", data.message);
+        setError(data.message);
+        setIsLoading(false);
+        showError(data.message);
+        if (data.code === "SESSION_NOT_FOUND" || data.code === "SESSION_FULL") onExit();
+      }
+    );
+
+    // Cleanup function: drop listeners first so leaving doesn't toast "Connection lost"
     return () => {
-      socket.off("connect");
-      socket.off("disconnect");
-      socket.off("connect_error");
-      socket.off("reconnect");
-      socket.off("reconnect_failed");
-      socket.off("game:joined");
-      socket.off("game:update");
-      socket.off("game:player_joined");
-      socket.off("game:player_left");
-      socket.off("game:error");
+      socket.removeAllListeners();
       socket.disconnect();
     };
-  }, [showError, showSuccess, showInfo, showWarning, connectionRetries]);
+  }, [showError, showSuccess, showInfo, showWarning, onExit]);
 
-  // Handle session creation and joining
+  // Join the session (creating it first for "new"); runs again after every reconnect
   useEffect(() => {
-    const initializeSession = async () => {
-      try {
-        // Get session ID from URL or localStorage (for rejoining)
-        const urlParams = new URLSearchParams(window.location.search);
-        const urlSessionId = urlParams.get("session");
-        const savedSessionId = localStorage.getItem("ai-dungeon-session-id");
+    if (!isConnected) return;
 
-        if (urlSessionId) {
-          // URL session takes precedence
-          setSessionId(urlSessionId);
-          localStorage.setItem("ai-dungeon-session-id", urlSessionId);
-          if (isConnected) {
-            socket.emit("game:join", { sessionId: urlSessionId });
-          }
-        } else if (savedSessionId) {
-          // Try to rejoin saved session
-          console.log(
-            `🔄 Attempting to rejoin saved session: ${savedSessionId}`
-          );
+    if (sessionId) {
+      window.history.replaceState({}, "", `?session=${sessionId}`);
+      socket.emit("game:join", { sessionId, playerKey: getPlayerKey() });
+      return;
+    }
 
-          const apiUrl =
-            import.meta.env.VITE_API_URL || "http://localhost:3001";
-          const response = await fetch(
-            `${apiUrl}/api/sessions/${savedSessionId}`
-          );
-
-          if (response.ok) {
-            const data = await response.json();
-            if (data.success && data.session.status === "active") {
-              setSessionId(savedSessionId);
-              window.history.replaceState({}, "", `?session=${savedSessionId}`);
-              if (isConnected) {
-                socket.emit("game:join", { sessionId: savedSessionId });
-              }
-              showSuccess("Rejoined your previous session");
-              return;
-            }
-          }
-
-          // Session doesn't exist or is inactive, create new one
-          console.log(
-            "❌ Saved session not found or inactive, creating new session"
-          );
-          localStorage.removeItem("ai-dungeon-session-id");
+    let cancelled = false;
+    fetch(`${API_URL}/api/game`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    })
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) {
+          throw new Error(data.message || `Server error: ${response.status}`);
         }
-
-        // Create new session
-        const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:3001";
-
-        console.log(
-          `🔄 Attempting to create game session at: ${apiUrl}/api/game`
-        );
-
-        const response = await fetch(`${apiUrl}/api/game`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-        });
-
-        console.log(`📡 Response status: ${response.status}`);
-
-        if (!response.ok) {
-          const errorText = await response.text();
-          console.error(`❌ Server error: ${response.status} - ${errorText}`);
-          throw new Error(
-            `Server error: ${response.status} - ${errorText || "Unknown error"}`
-          );
-        }
-
-        const data = await response.json();
-        console.log(`✅ Session creation response:`, data);
-
-        if (data.success) {
+        // Save even if this effect was cancelled: the session exists on the server either way
+        setOwnerToken(data.sessionId, data.ownerToken);
+        if (!cancelled) {
           setSessionId(data.sessionId);
-          localStorage.setItem("ai-dungeon-session-id", data.sessionId);
-          if (isConnected) {
-            socket.emit("game:join", { sessionId: data.sessionId });
-          }
-          // Update URL with session ID
-          window.history.replaceState({}, "", `?session=${data.sessionId}`);
           showSuccess("Game session created successfully");
-        } else {
-          throw new Error(data.message || "Failed to create game session");
         }
-      } catch (error) {
-        console.error("❌ Error initializing session:", error);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        console.error("❌ Error creating session:", error);
         const errorMessage =
           error instanceof Error
             ? error.message
             : "Failed to create game session";
         setError(errorMessage);
         showError(errorMessage);
-      }
+      });
+    return () => {
+      cancelled = true;
     };
-
-    if (isConnected) {
-      initializeSession();
-    }
-  }, [isConnected, showSuccess, showError]);
+  }, [isConnected, sessionId, showSuccess, showError]);
 
   const handleCommand = useCallback(
     (command: string) => {
@@ -317,10 +314,17 @@ function GameView() {
     [isConnected, showError, showInfo]
   );
 
-  const copySessionId = () => {
-    navigator.clipboard.writeText(sessionId);
+  const copySessionId = async () => {
+    const link = `${window.location.origin}${window.location.pathname}?session=${sessionId}`;
+    try {
+      // navigator.clipboard only exists on https and localhost, and the browser may refuse
+      await navigator.clipboard.writeText(link);
+    } catch {
+      showError(`Couldn't copy the link. Share it by hand: ${link}`);
+      return;
+    }
     setCopied(true);
-    showSuccess("Session ID copied to clipboard!");
+    showSuccess("Invite link copied to clipboard!");
     setTimeout(() => setCopied(false), 2000);
   };
 
@@ -329,25 +333,20 @@ function GameView() {
     showSuccess("Story log cleared successfully");
   };
 
-  const handleBackToLanding = () => {
-    window.history.replaceState({}, "", "/");
-    window.location.reload();
-  };
-
   return (
     <div className="min-h-screen bg-gradient-to-br from-background to-muted/20">
       {/* Header */}
       <FadeInContainer delay={0}>
         <div className="container mx-auto px-4 py-6">
-          <div className="flex justify-between items-center">
+          <div className="flex flex-wrap justify-between items-center gap-2">
             <div className="flex items-center space-x-4">
-              <Button variant="ghost" size="sm" onClick={handleBackToLanding}>
+              <Button variant="ghost" size="sm" onClick={onExit}>
                 <ArrowLeft className="h-4 w-4 mr-2" />
                 Back to Menu
               </Button>
               <div className="flex items-center space-x-2">
                 <Sparkles className="h-6 w-6 text-primary" />
-                <h1 className="text-xl font-bold">AI Dungeon Master</h1>
+                <h1 className="hidden sm:block text-xl font-bold">AI Dungeon Master</h1>
               </div>
             </div>
             <div className="flex items-center space-x-4">
@@ -380,7 +379,12 @@ function GameView() {
                     <code className="px-2 py-1 bg-muted rounded text-sm font-mono border border-border">
                       {sessionId}
                     </code>
-                    <Button variant="outline" size="sm" onClick={copySessionId}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={copySessionId}
+                      aria-label="Copy invite link"
+                    >
                       {copied ? (
                         <CheckCircle className="h-4 w-4 text-green-500" />
                       ) : (
@@ -392,7 +396,7 @@ function GameView() {
               </CardHeader>
               <CardContent>
                 <p className="text-sm text-muted-foreground">
-                  Share this session ID with friends to play together
+                  Copy the invite link and share it with friends to play together
                 </p>
               </CardContent>
             </Card>
@@ -412,7 +416,7 @@ function GameView() {
         )}
 
         {/* Game Interface */}
-        <div className="grid lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Story Log */}
           <div className="lg:col-span-2">
             <FadeInContainer delay={200}>
@@ -464,6 +468,44 @@ function GameView() {
                 </CardContent>
               </Card>
             </FadeInContainer>
+
+            {/* Party: each player's character (shared world state) */}
+            {Object.keys(characters).length > 0 && (
+              <FadeInContainer delay={350}>
+                <Card className="shadow-lg border-primary/10">
+                  <CardHeader>
+                    <CardTitle>Party</CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-4 text-sm">
+                    {Object.entries(characters).map(([id, character]) => (
+                      <div key={id} className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-medium">
+                            {id === myPlayerId ? "You" : `Player ${id.slice(0, 4)}`}
+                          </span>
+                          <Badge
+                            variant={character.hp > 30 ? "secondary" : "destructive"}
+                          >
+                            <Heart className="h-3 w-3 mr-1" />
+                            {character.hp}/100
+                          </Badge>
+                        </div>
+                        <p className="flex items-center text-muted-foreground">
+                          <MapPin className="h-3 w-3 mr-1 shrink-0" />
+                          {character.location}
+                        </p>
+                        <p className="flex items-center text-muted-foreground">
+                          <Package className="h-3 w-3 mr-1 shrink-0" />
+                          {character.inventory.length
+                            ? character.inventory.join(", ")
+                            : "Empty-handed"}
+                        </p>
+                      </div>
+                    ))}
+                  </CardContent>
+                </Card>
+              </FadeInContainer>
+            )}
 
             {/* Quick Commands */}
             <FadeInContainer delay={400}>

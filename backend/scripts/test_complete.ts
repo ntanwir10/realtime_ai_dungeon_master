@@ -1,4 +1,4 @@
-import { getClient, connection } from "../src/redisClient.js";
+import { getClient, connection, redisManager } from "../src/redisClient.js";
 import {
   createGameSession,
   logEvent,
@@ -22,7 +22,7 @@ async function testCompleteImplementation() {
 
     // Test Phase 2: Game session creation and event logging
     console.log("\n--- Phase 2: Game Session Management ---");
-    const sessionId = await createGameSession();
+    const { sessionId } = await createGameSession();
     console.log(`✓ Created game session: ${sessionId}`);
 
     await logEvent(sessionId, "player1", {
@@ -72,7 +72,7 @@ async function testCompleteImplementation() {
       process.env.OPENAI_API_KEY !== "your_openai_api_key_here"
     ) {
       try {
-        const narrative = await getAIResponse(sessionId, "look around");
+        const narrative = await getAIResponse(sessionId, "player1", "look around");
         console.log(`✓ AI response received: ${narrative.substring(0, 50)}...`);
       } catch (error) {
         console.log(`⚠ AI test skipped: ${(error as Error).message}`);
@@ -100,8 +100,10 @@ async function testCompleteImplementation() {
     console.log("✅ Documentation: README and setup - COMPLETE");
   } catch (error) {
     console.error("\n❌ Test failed:", error);
+    process.exitCode = 1;
   } finally {
     console.log("\n=== Test Complete ===");
+    await redisManager.disconnect();
   }
 }
 

@@ -1,10 +1,9 @@
-version: "3.8"
-
 services:
   redis:
-    image: redislabs/rejson:latest
-    ports:
-      - "6379:6379"
+    # Redis 8 includes the JSON module the lore store needs
+    image: redis:8.2.12-bookworm
+    # No published port: this Redis has no password, so only the backend (on the
+    # compose network) may reach it. deploy.sh checks it with redis-cli inside the container.
     volumes:
       - redis_data:/data
     restart: unless-stopped
@@ -18,8 +17,8 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    ports:
-      - "3001:3001"
+    # No published port: clients reach the API only through nginx, which is what
+    # makes TRUST_PROXY=1 (in .env.production) safe for the per-IP limits
     env_file:
       - ./backend/.env.production
     environment:
@@ -47,10 +46,9 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+    # nginx in this container proxies /api and /socket.io to the backend
     ports:
       - "5173:5173"
-    environment:
-      - VITE_API_URL=http://localhost:3001
     depends_on:
       backend:
         condition: service_healthy
@@ -63,7 +61,8 @@ services:
           "--no-verbose",
           "--tries=1",
           "--spider",
-          "http://localhost:5173/",
+          # 127.0.0.1, not localhost: busybox wget may try ::1, and nginx listens on IPv4
+          "http://127.0.0.1:5173/",
         ]
       interval: 30s
       timeout: 10s

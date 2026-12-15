@@ -1,34 +1,42 @@
 import express, { Request, Response, NextFunction } from "express";
 import dotenv from "dotenv";
 import { createServer } from "http";
-import { Server } from "socket.io";
+import { Server, Socket } from "socket.io";
 import cors from "cors";
+import { createHash } from "crypto";
 import {
   generalLimiter,
-  gameCommandLimiter,
   sessionCreationLimiter,
   loreLimiter,
-  socketRateLimiter,
+  allowCommand,
+  allowJoin,
+  COMMANDS_PER_MINUTE,
 } from "./utils/rateLimiter.js";
-import {
-  errorHandler,
-  asyncHandler,
-  socketErrorHandler,
-} from "./utils/errorHandler.js";
+import { errorHandler, asyncHandler } from "./utils/errorHandler.js";
 import {
   createGameSession,
-  logEvent,
   getAIResponse,
+  sessionExists,
+  isSessionOwner,
+  safeEqual,
+  getSessionHistory,
+  getCharacters,
+  resetSessionsOnStartup,
   setupSessionSubscriber,
   getActiveSessions,
   getSessionDetails,
   joinSession,
+  MAX_PLAYERS_PER_SESSION,
   leaveSession,
   deleteSession,
   cleanupAllSubscribers,
 } from "./gameService.js";
 import { initializeDefaultLore } from "./loreService.js";
-import { connection as redisConnection } from "./redisClient.js";
+import {
+  connection as redisConnection,
+  getClient,
+  getSubscriber,
+} from "./redisClient.js";
 import { validateEnvironment } from "./utils/envValidation.js";
 
 dotenv.config();
@@ -43,14 +51,15 @@ try {
 
 const app = express();
 const httpServer = createServer(app);
+const allowedOrigins = [
+  "http://localhost:5173",
+  "http://localhost:5174",
+  "http://localhost:5175",
+  process.env.FRONTEND_URL || "http://localhost:5173",
+];
 const io = new Server(httpServer, {
   cors: {
-    origin: [
-      "http://localhost:5173",
-      "http://localhost:5174",
-      "http://localhost:5175",
-      process.env.FRONTEND_URL || "http://localhost:5173",
-    ],
+    origin: allowedOrigins,
     methods: ["GET", "POST", "DELETE", "OPTIONS"],
     credentials: true,
   },
@@ -59,16 +68,54 @@ const io = new Server(httpServer, {
 });
 
 const port = process.env.PORT || 3001;
+const MAX_COMMAND_LENGTH = 500;
+const MAX_CONNECTIONS_PER_IP = 20;
+
+// Number of trusted proxies in front of the backend (1 behind the nginx container).
+// Only set it when every request really comes through those proxies: otherwise
+// clients can forge X-Forwarded-For and dodge the per-IP limits.
+const TRUST_PROXY_HOPS = Number(process.env.TRUST_PROXY) || 0;
+if (TRUST_PROXY_HOPS > 0) app.set("trust proxy", TRUST_PROXY_HOPS); // fixes req.ip for REST
+
+// Same rule for sockets, which `trust proxy` doesn't cover: the client is the address
+// our last trusted proxy appended to X-Forwarded-For.
+const socketIp = (socket: Socket): string => {
+  const forwarded = String(socket.handshake.headers["x-forwarded-for"] ?? "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return TRUST_PROXY_HOPS > 0 && forwarded.length >= TRUST_PROXY_HOPS
+    ? forwarded[forwarded.length - TRUST_PROXY_HOPS]
+    : socket.handshake.address;
+};
+
+// Per-instance state: sockets and their rooms live on this process anyway
+const connectionsPerIp = new Map<string, number>();
+const busySessions = new Set<string>(); // sessions with an AI call in flight
+
+// Public player id derived from a secret key the browser keeps: it survives refreshes and
+// reconnects, and seeing someone's (public) id doesn't let you act as them.
+// Clients without a key get a per-connection id, as before.
+const playerIdFrom = (socket: Socket, key: unknown): string =>
+  typeof key === "string" && key.length >= 16 && key.length <= 100
+    ? createHash("sha256").update(key).digest("hex").slice(0, 16)
+    : socket.id;
+
+// Take a player out of a session's list and tell the room, unless the same player is still
+// there in another tab (one player key per browser). The leaving socket is no longer in the room.
+async function leaveUnlessStillHere(sessionId: string, playerId: string) {
+  const stillHere = (await io.in(sessionId).fetchSockets()).some(
+    (other) => other.data.playerId === playerId
+  );
+  if (stillHere) return;
+  await leaveSession(sessionId, playerId);
+  io.to(sessionId).emit("game:player_left", { playerId, sessionId, timestamp: Date.now() });
+}
 
 // CORS middleware
 app.use(
   cors({
-    origin: [
-      "http://localhost:5173",
-      "http://localhost:5174",
-      "http://localhost:5175",
-      process.env.FRONTEND_URL || "http://localhost:5173",
-    ],
+    origin: allowedOrigins,
     credentials: true,
     methods: ["GET", "POST", "DELETE", "OPTIONS"],
   })
@@ -76,8 +123,8 @@ app.use(
 
 // Middleware
 app.use(generalLimiter);
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+// Every endpoint takes small JSON bodies; none takes form data
+app.use(express.json({ limit: "100kb" }));
 
 // Request logging middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -100,16 +147,6 @@ app.get("/", (req: Request, res: Response) => {
   });
 });
 
-// Error handling middleware
-app.use((error: Error, req: Request, res: Response, next: NextFunction) => {
-  console.error("❌ Express error:", error);
-  res.status(500).json({
-    success: false,
-    message: "Internal server error",
-    error: process.env.NODE_ENV === "development" ? error.message : undefined,
-  });
-});
-
 async function startServer() {
   try {
     console.log("🚀 Starting AI Dungeon Master server...");
@@ -117,6 +154,9 @@ async function startServer() {
     // Ensure Redis connection is established before starting the server
     await redisConnection;
     console.log("✅ Redis client connected successfully.");
+
+    // Rebuild the session index; no sockets survive a restart, so player lists are stale
+    await resetSessionsOnStartup();
 
     // Initialize lore system
     try {
@@ -148,11 +188,12 @@ async function startServer() {
       sessionCreationLimiter,
       asyncHandler(async (req: Request, res: Response) => {
         console.log("🎮 Creating new game session...");
-        const sessionId = await createGameSession();
+        const { sessionId, ownerToken } = await createGameSession();
         console.log(`✅ Created new game session: ${sessionId}`);
         res.status(201).json({
           success: true,
           sessionId,
+          ownerToken, // secret: the creator sends it back to delete the session
           message: "Game session created successfully",
         });
       })
@@ -212,14 +253,35 @@ async function startServer() {
       async (req: Request, res: Response) => {
         try {
           const { sessionId } = req.params;
-          const deleted = await deleteSession(sessionId);
+          if (!(await sessionExists(sessionId))) {
+            return res.status(404).json({
+              success: false,
+              message: "Session not found",
+            });
+          }
 
+          // Session ids are public (listed on the menu), so deleting needs the creator's token
+          if (!(await isSessionOwner(sessionId, req.get("X-Owner-Token") || ""))) {
+            return res.status(403).json({
+              success: false,
+              message: "Only the session's creator can delete it",
+            });
+          }
+
+          const deleted = await deleteSession(sessionId);
           if (!deleted) {
             return res.status(404).json({
               success: false,
               message: "Session not found",
             });
           }
+
+          // Tell players still inside, then drop them from the room
+          io.to(sessionId).emit("game:session_deleted", {
+            sessionId,
+            timestamp: Date.now(),
+          });
+          io.in(sessionId).socketsLeave(sessionId);
 
           res.json({
             success: true,
@@ -246,41 +308,23 @@ async function startServer() {
       asyncHandler(async (req: Request, res: Response) => {
         const { type } = req.query;
         const { getLoreByType } = await import("./loreService.js");
+        // Embeddings are 1536 floats each and only used server-side
+        const withoutEmbedding = ({ embedding: _embedding, ...rest }: any) => rest;
 
         if (type && typeof type === "string") {
           const lore = await getLoreByType(type);
           res.json({
             success: true,
-            lore,
+            lore: lore.map(withoutEmbedding),
             type,
           });
         } else {
-          // Get all lore entries using basic Redis operations
-          const { getClient } = await import("./redisClient.js");
-          const client = await getClient();
-          const allKeys = await client.keys("lore:*");
-          const loreKeys = allKeys.filter(
-            (key: string) =>
-              key.startsWith("lore:") &&
-              !key.includes(":type:") &&
-              !key.includes(":tag:")
-          );
-
-          const allLore = [];
-          for (const key of loreKeys) {
-            try {
-              const loreData = await client.json.get(key);
-              if (loreData) {
-                allLore.push(loreData as any);
-              }
-            } catch (error) {
-              console.warn(`⚠️ Failed to get lore from ${key}:`, error);
-            }
-          }
+          const { getAllLore } = await import("./loreService.js");
+          const allLore = await getAllLore();
 
           res.json({
             success: true,
-            lore: allLore,
+            lore: allLore.map(withoutEmbedding),
           });
         }
       })
@@ -290,17 +334,42 @@ async function startServer() {
       "/api/lore",
       loreLimiter,
       asyncHandler(async (req: Request, res: Response) => {
-        const { type, title, content, tags } = req.body;
+        // Lore is injected into every session's AI prompt, so only an admin may add it
+        const adminToken = process.env.ADMIN_TOKEN;
+        if (
+          !adminToken ||
+          !safeEqual(req.get("Authorization") || "", `Bearer ${adminToken}`)
+        ) {
+          return res.status(403).json({
+            success: false,
+            message: adminToken
+              ? "Admin token required"
+              : "Lore editing is disabled (set ADMIN_TOKEN to enable it)",
+          });
+        }
 
-        if (!type || !title || !content) {
+        const { type, title, content } = req.body ?? {};
+        const tags = req.body?.tags ?? [];
+        const isText = (v: unknown, max: number) =>
+          typeof v === "string" && v.trim().length > 0 && v.length <= max;
+
+        // Content must also fit the embedding model's input limit
+        if (!isText(type, 40) || !isText(title, 200) || !isText(content, 4000)) {
           return res.status(400).json({
             success: false,
-            message: "Type, title, and content are required",
+            message:
+              "Type (max 40 characters), title (max 200) and content (max 4000) are required strings",
+          });
+        }
+        if (!Array.isArray(tags) || tags.length > 20 || !tags.every((t) => isText(t, 40))) {
+          return res.status(400).json({
+            success: false,
+            message: "Tags must be a list of at most 20 short strings",
           });
         }
 
         const { createLoreEntry } = await import("./loreService.js");
-        const id = await createLoreEntry(type, title, content, tags || []);
+        const id = await createLoreEntry(type, title, content, tags);
 
         res.status(201).json({
           success: true,
@@ -313,16 +382,29 @@ async function startServer() {
     // Enhanced health check endpoint
     app.get("/api/health", async (req: Request, res: Response) => {
       try {
-        // Check Redis connection
-        const redisStatus = await redisConnection
-          .then(() => "connected")
-          .catch(() => "disconnected");
+        // A real round trip: the startup connection promise stays resolved even if Redis goes down later
+        let timer: NodeJS.Timeout | undefined;
+        const redisStatus = await Promise.race([
+          (async () => {
+            await getClient().ping();
+            return "connected";
+          })(),
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve("disconnected"), 2000);
+          }),
+        ])
+          .catch(() => "disconnected")
+          .finally(() => clearTimeout(timer));
+        // Narratives reach players through the subscriber, so it must be up too
+        const subscriberReady = getSubscriber().isReady;
+        const healthy = redisStatus === "connected" && subscriberReady;
 
-        res.status(200).json({
-          status: "healthy",
+        res.status(healthy ? 200 : 503).json({
+          status: healthy ? "healthy" : "unhealthy",
           timestamp: new Date().toISOString(),
           uptime: process.uptime(),
           redis: redisStatus,
+          redisSubscriber: subscriberReady ? "connected" : "reconnecting",
           environment: process.env.NODE_ENV || "development",
           version: process.env.npm_package_version || "1.0.0",
         });
@@ -339,29 +421,31 @@ async function startServer() {
       }
     });
 
+    // Cap concurrent sockets per client IP
+    io.use((socket, next) => {
+      const ip = socketIp(socket);
+      const open = connectionsPerIp.get(ip) ?? 0;
+      if (open >= MAX_CONNECTIONS_PER_IP) {
+        return next(new Error("Too many connections from your address"));
+      }
+      connectionsPerIp.set(ip, open + 1);
+      socket.on("disconnect", () => {
+        const left = (connectionsPerIp.get(ip) ?? 1) - 1;
+        if (left > 0) connectionsPerIp.set(ip, left);
+        else connectionsPerIp.delete(ip);
+      });
+      next();
+    });
+
     // Socket.io connection handling with comprehensive error handling
     io.on("connection", (socket) => {
       console.log(
         `🔌 Socket connected: ${socket.id} (not yet joined any session)`
       );
 
-      // Apply rate limiting to socket
-      const socketLimiter = socketRateLimiter(50, 60000); // 50 events per minute
-      socketLimiter(socket, (err?: Error) => {
-        if (err) {
-          socketErrorHandler(socket, err);
-          return;
-        }
-      });
-
-      // Handle connection errors
-      socket.on("connect_error", (error) => {
-        socketErrorHandler(socket, error);
-      });
-
-      socket.on("game:join", async (data: { sessionId: string }) => {
+      socket.on("game:join", async (data: { sessionId: string; playerKey?: string }) => {
         try {
-          if (!data.sessionId) {
+          if (typeof data?.sessionId !== "string" || !data.sessionId || data.sessionId.length > 64) {
             socket.emit("game:error", {
               message: "Session ID is required",
               timestamp: Date.now(),
@@ -369,22 +453,52 @@ async function startServer() {
             return;
           }
 
-          console.log(
-            `🎮 Player ${socket.id} joining game session: ${data.sessionId}`
-          );
-
-          // Join the session in Redis
-          const joined = await joinSession(data.sessionId, socket.id);
-          if (!joined) {
+          if (!(await allowJoin(socketIp(socket)))) {
             socket.emit("game:error", {
-              message: "Session not found or inactive",
+              message: "Too many joins from your address. Please wait a moment.",
+              code: "RATE_LIMITED",
               timestamp: Date.now(),
             });
             return;
           }
 
+          const playerId = playerIdFrom(socket, data.playerKey);
+          console.log(
+            `🎮 Player ${playerId} joining game session: ${data.sessionId}`
+          );
+
+          // Join the session in Redis
+          const joined = await joinSession(data.sessionId, playerId);
+          if (joined !== "ok") {
+            socket.emit("game:error", {
+              ...(joined === "full"
+                ? { message: `This session is full (max ${MAX_PLAYERS_PER_SESSION} players)`, code: "SESSION_FULL" }
+                : { message: "Session not found or inactive", code: "SESSION_NOT_FOUND" }),
+              timestamp: Date.now(),
+            });
+            return;
+          }
+          // Switching sessions: leave the previous room and players set. Forget it first, so a
+          // disconnect during this leave doesn't repeat it.
+          const previous = socket.data.sessionId;
+          if (previous && previous !== data.sessionId) {
+            socket.leave(previous);
+            socket.data.sessionId = undefined;
+            await leaveUnlessStillHere(previous, socket.data.playerId ?? playerId);
+          }
+
+          // The tab closed while we were adding it, and its disconnect handler didn't know about
+          // this session: take the player out here instead of leaving a ghost
+          if (socket.disconnected) {
+            if (socket.data.sessionId !== data.sessionId) {
+              await leaveUnlessStillHere(data.sessionId, playerId);
+            }
+            return;
+          }
+
           socket.join(data.sessionId);
           socket.data.sessionId = data.sessionId;
+          socket.data.playerId = playerId;
 
           // Set up pub/sub for this session if not already done
           try {
@@ -400,16 +514,20 @@ async function startServer() {
 
           socket.emit("game:joined", {
             sessionId: data.sessionId,
-            playerId: socket.id,
+            playerId,
+            history: await getSessionHistory(data.sessionId),
+            characters: await getCharacters(data.sessionId),
             timestamp: Date.now(),
           });
 
-          // Notify other players in the session
-          socket.to(data.sessionId).emit("game:player_joined", {
-            playerId: socket.id,
-            sessionId: data.sessionId,
-            timestamp: Date.now(),
-          });
+          // Notify other players in the session (not on a repeat join)
+          if (previous !== data.sessionId) {
+            socket.to(data.sessionId).emit("game:player_joined", {
+              playerId,
+              sessionId: data.sessionId,
+              timestamp: Date.now(),
+            });
+          }
         } catch (error) {
           console.error("❌ Error in game:join:", error);
           socket.emit("game:error", {
@@ -430,26 +548,65 @@ async function startServer() {
             return;
           }
 
-          if (!data.command || data.command.trim().length === 0) {
+          const command =
+            typeof data?.command === "string" ? data.command.trim() : "";
+          if (!command) {
             socket.emit("game:error", {
               message: "Command cannot be empty",
               timestamp: Date.now(),
             });
             return;
           }
+          if (command.length > MAX_COMMAND_LENGTH) {
+            socket.emit("game:error", {
+              message: `Command is too long (max ${MAX_COMMAND_LENGTH} characters)`,
+              timestamp: Date.now(),
+            });
+            return;
+          }
+
+          // The session may have been deleted or expired since joining
+          if (!(await sessionExists(sessionId))) {
+            socket.leave(sessionId);
+            socket.data.sessionId = undefined;
+            socket.emit("game:error", {
+              message: "This session no longer exists",
+              code: "SESSION_NOT_FOUND",
+              timestamp: Date.now(),
+            });
+            return;
+          }
 
           console.log(
-            `🎯 Received command from ${socket.id} in session ${sessionId}: ${data.command}`
+            `🎯 Received command from ${socket.id} in session ${sessionId}: ${command}`
           );
 
-          // Log the command event
-          await logEvent(sessionId, socket.id, {
-            action: "command",
-            target: data.command,
-          });
+          if (!(await allowCommand(socketIp(socket)))) {
+            socket.emit("game:error", {
+              message: `You're sending commands too quickly (max ${COMMANDS_PER_MINUTE} per minute). Please wait a moment.`,
+              code: "RATE_LIMITED",
+              timestamp: Date.now(),
+            });
+            return;
+          }
 
-          // Get AI response
-          await getAIResponse(sessionId, data.command);
+          // One AI call at a time per session keeps the story in order and caps spend
+          if (busySessions.has(sessionId)) {
+            socket.emit("game:error", {
+              message: "The DM is still answering the last action. Try again in a moment.",
+              code: "DM_BUSY",
+              timestamp: Date.now(),
+            });
+            return;
+          }
+          busySessions.add(sessionId);
+
+          // Logs the turn, broadcasts it, and gets the AI response
+          try {
+            await getAIResponse(sessionId, socket.data.playerId, command);
+          } finally {
+            busySessions.delete(sessionId);
+          }
           // The narrative will be broadcast via pub/sub
         } catch (error) {
           console.error("❌ Error processing command:", error);
@@ -460,21 +617,17 @@ async function startServer() {
         }
       });
 
-      socket.on("disconnect", (reason) => {
-        if (socket.data.sessionId) {
+      socket.on("disconnect", async (reason) => {
+        const { sessionId, playerId } = socket.data;
+        if (sessionId) {
           console.log(
-            `🔌 Player ${socket.id} disconnected from session: ${socket.data.sessionId} - Reason: ${reason}`
+            `🔌 Player ${playerId} disconnected from session: ${sessionId} - Reason: ${reason}`
           );
-          // Remove player from Redis session
-          leaveSession(socket.data.sessionId, socket.id).catch((error) => {
+          try {
+            await leaveUnlessStillHere(sessionId, playerId);
+          } catch (error) {
             console.error("❌ Error leaving session:", error);
-          });
-
-          socket.to(socket.data.sessionId).emit("game:player_left", {
-            playerId: socket.id,
-            sessionId: socket.data.sessionId,
-            timestamp: Date.now(),
-          });
+          }
         } else {
           console.log(
             `🔌 Socket disconnected: ${socket.id} (was not in any session) - Reason: ${reason}`

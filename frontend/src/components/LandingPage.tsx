@@ -1,10 +1,11 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { ThemeToggle } from "./theme-toggle";
-import { useToast } from "./ToastProvider";
+import { useToast } from "./useToast";
+import { getLastSession, getOwnerTokens, setOwnerToken } from "../lib/utils";
 import {
   Sparkles,
   ArrowRight,
@@ -34,16 +35,19 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
   >([]);
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
-  const { showSuccess } = useToast();
+  const { showSuccess, showError } = useToast();
+  const ownerTokens = getOwnerTokens();
+  const lastSession = getLastSession();
+  const canResume = sessions.some((s) => s.sessionId === lastSession);
 
   const handleJoinSession = (sessionId: string) => {
     onJoinSession(sessionId);
   };
 
-  const fetchSessions = async () => {
+  const fetchSessions = useCallback(async () => {
     setLoading(true);
     try {
-      const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:3001";
+      const apiUrl = import.meta.env.VITE_API_URL || "";
       const response = await fetch(`${apiUrl}/api/sessions`);
 
       if (!response.ok) {
@@ -58,33 +62,32 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
       }
     } catch (error) {
       console.error("❌ Error fetching sessions:", error);
+      showError("Couldn't load active sessions. Is the server running?");
     } finally {
       setLoading(false);
     }
-  };
+  }, [showError]);
 
   const handleDeleteSession = async (sessionId: string) => {
     try {
-      const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:3001";
+      const apiUrl = import.meta.env.VITE_API_URL || "";
       const response = await fetch(`${apiUrl}/api/sessions/${sessionId}`, {
         method: "DELETE",
+        headers: { "X-Owner-Token": ownerTokens[sessionId] ?? "" },
       });
 
       if (response.ok) {
+        setOwnerToken(sessionId, null);
         showSuccess("Session deleted successfully");
-        // Remove from localStorage if it was the current session
-        const currentSession = localStorage.getItem("ai-dungeon-session-id");
-        if (currentSession === sessionId) {
-          localStorage.removeItem("ai-dungeon-session-id");
-        }
         // Refresh the sessions list
         fetchSessions();
       } else {
-        const data = await response.json();
-        console.error(data.message || "Failed to delete session");
+        const data = await response.json().catch(() => ({}));
+        showError(data.message || "Failed to delete session");
       }
     } catch (error) {
       console.error("❌ Error deleting session:", error);
+      showError("Failed to delete session");
     }
   };
 
@@ -133,7 +136,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
       step: "1",
       title: "Create or Join",
       description:
-        "Start a new adventure or join an existing one with a session ID.",
+        "Start a new adventure, or join one from the list or an invite link.",
     },
     {
       step: "2",
@@ -157,7 +160,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
 
   useEffect(() => {
     fetchSessions();
-  }, []);
+  }, [fetchSessions]);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-background to-muted/20">
@@ -191,6 +194,16 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
               Start New Adventure
               <ArrowRight className="ml-2 h-5 w-5" />
             </Button>
+            {canResume && lastSession && (
+              <Button
+                size="lg"
+                variant="outline"
+                onClick={() => handleJoinSession(lastSession)}
+                className="text-lg px-8"
+              >
+                Resume last adventure
+              </Button>
+            )}
             <Badge variant="secondary" className="text-lg px-4 py-2">
               <Sparkles className="mr-2 h-4 w-4" />
               Powered by AI
@@ -199,7 +212,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
         </div>
 
         {/* Main Content Grid */}
-        <div className="grid lg:grid-cols-2 gap-8 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start">
           {/* Left Column - Create & Join Sessions */}
           <div className="space-y-6">
             {/* Create New Session */}
@@ -252,6 +265,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                   <div className="relative">
                     <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                     <Input
+                      aria-label="Search sessions"
                       placeholder="Search sessions..."
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
@@ -262,19 +276,11 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
 
                 {/* Session Count Indicator */}
                 {!loading && filteredSessions.length > 0 && (
-                  <div
-                    className={`mb-4 text-sm ${
-                      sessions.length === 0
-                        ? "text-red-600 dark:text-red-400"
-                        : "text-green-600 dark:text-green-400"
-                    }`}
-                  >
+                  <div className="mb-4 text-sm text-green-600 dark:text-green-400">
                     {searchTerm
                       ? `Found ${filteredSessions.length} matching session${
                           filteredSessions.length !== 1 ? "s" : ""
                         }`
-                      : sessions.length === 0
-                      ? "No active sessions found"
                       : `Found ${sessions.length} active session${
                           sessions.length !== 1 ? "s" : ""
                         }`}
@@ -297,9 +303,9 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                     {filteredSessions.map((session) => (
                       <div
                         key={session.sessionId}
-                        className="flex items-center justify-between p-4 border rounded-lg hover:bg-muted/50 transition-colors"
+                        className="flex flex-wrap items-center justify-between gap-2 p-4 border rounded-lg hover:bg-muted/50 transition-colors"
                       >
-                        <div className="flex items-center space-x-3">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
                           <div className="flex items-center space-x-2">
                             <Users className="h-4 w-4 text-muted-foreground" />
                             <span className="font-mono text-sm">
@@ -324,10 +330,11 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                           >
                             Join
                           </Button>
-                          {handleDeleteSession && (
+                          {ownerTokens[session.sessionId] && (
                             <Button
                               size="sm"
                               variant="destructive"
+                              aria-label={`Delete session ${session.sessionId}`}
                               onClick={() =>
                                 handleDeleteSession(session.sessionId)
                               }
@@ -361,7 +368,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                 <div className="flex items-start space-x-2">
                   <CheckCircle className="h-4 w-4 text-green-500 mt-1 flex-shrink-0" />
                   <p className="text-sm">
-                    Share session IDs with friends to play together
+                    Copy the invite link in a game to play with friends
                   </p>
                 </div>
                 <div className="flex items-start space-x-2">
