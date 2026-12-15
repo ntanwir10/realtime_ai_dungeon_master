@@ -27,17 +27,23 @@ export interface Lore {
 }
 
 // Generate embedding for text
-export async function generateEmbedding(text: string): Promise<number[]> {
+export async function generateEmbedding(
+  text: string,
+  options?: { timeout?: number; maxRetries?: number }
+): Promise<number[]> {
   if (!openai) {
     throw new Error("OpenAI not initialized for embeddings");
   }
 
   try {
-    const response = await openai.embeddings.create({
-      model: "text-embedding-3-small",
-      input: text,
-      encoding_format: "float",
-    });
+    const response = await openai.embeddings.create(
+      {
+        model: "text-embedding-3-small",
+        input: text,
+        encoding_format: "float",
+      },
+      options
+    );
 
     return response.data[0].embedding;
   } catch (error) {
@@ -75,16 +81,14 @@ export async function createLoreEntry(
       updated_at: Date.now(),
     };
 
-    // Store in Redis using JSON
-    await client.json.set(`lore:${id}`, "$", lore as any);
-
-    // Add to type index
-    await client.sAdd(`lore:type:${type}`, id);
-
-    // Add to tags index
-    for (const tag of tags) {
-      await client.sAdd(`lore:tag:${tag}`, id);
-    }
+    // The document and its type and tag sets in one step, so a Redis blip can't leave
+    // an entry that the vector index finds but getLoreByType doesn't
+    const multi = client
+      .multi()
+      .json.set(`lore:${id}`, "$", lore as any)
+      .sAdd(`lore:type:${type}`, id);
+    for (const tag of tags) multi.sAdd(`lore:tag:${tag}`, id);
+    await multi.exec();
 
     console.log(`✅ Created lore entry: ${id}`);
     return id;
@@ -138,18 +142,17 @@ export async function getAllLore(): Promise<Lore[]> {
   return result.documents.map(({ value }) => value as unknown as Lore);
 }
 
-// Nearest lore entries to the query (KNN on the vector index), optionally of one type
+// Nearest lore entries to the query (KNN on the vector index)
 export async function searchLoreBySimilarity(
   query: string,
-  limit: number = 5,
-  type?: string
+  limit: number = 5
 ): Promise<Pick<Lore, "type" | "title" | "content">[]> {
   try {
-    const embedding = await generateEmbedding(query);
-    const filter = type ? `(@type:{${type.replace(/[^\w]/g, "")}})` : "*";
+    // This runs inside a player's turn while the session waits, so fail fast and go without lore
+    const embedding = await generateEmbedding(query, { timeout: 5_000, maxRetries: 0 });
     const result = await getClient().ft.search(
       LORE_INDEX,
-      `${filter}=>[KNN ${limit} @embedding $vec AS score]`,
+      `*=>[KNN ${limit} @embedding $vec AS score]`,
       {
         PARAMS: { vec: Buffer.from(new Float32Array(embedding).buffer) },
         SORTBY: "score",
@@ -190,76 +193,6 @@ export async function getLoreByType(type: string): Promise<Lore[]> {
   } catch (error) {
     console.error("❌ Failed to get lore by type:", error);
     return [];
-  }
-}
-
-// Update lore entry
-export async function updateLoreEntry(
-  id: string,
-  updates: Partial<{ title: string; content: string; tags: string[] }>
-): Promise<boolean> {
-  try {
-    const client = await getClient();
-    const loreData = await client.json.get(`lore:${id}`);
-
-    if (!loreData) {
-      return false;
-    }
-
-    const lore = loreData as unknown as Lore;
-
-    // Update fields
-    if (updates.title) lore.title = updates.title;
-    if (updates.content) lore.content = updates.content;
-    if (updates.tags) lore.tags = updates.tags;
-
-    // Regenerate embedding if content changed
-    if (updates.content) {
-      lore.embedding = await generateEmbedding(
-        `${lore.title}: ${lore.content}`
-      );
-    }
-
-    lore.updated_at = Date.now();
-
-    // Update in Redis
-    await client.json.set(`lore:${id}`, "$", lore as any);
-
-    console.log(`✅ Updated lore entry: ${id}`);
-    return true;
-  } catch (error) {
-    console.error("❌ Failed to update lore entry:", error);
-    return false;
-  }
-}
-
-// Delete lore entry
-export async function deleteLoreEntry(id: string): Promise<boolean> {
-  try {
-    const client = await getClient();
-
-    // Get lore data to remove from indexes
-    const loreData = await client.json.get(`lore:${id}`);
-    if (loreData) {
-      const lore = loreData as unknown as Lore;
-
-      // Remove from type index
-      await client.sRem(`lore:type:${lore.type}`, id);
-
-      // Remove from tag indexes
-      for (const tag of lore.tags) {
-        await client.sRem(`lore:tag:${tag}`, id);
-      }
-    }
-
-    // Delete the lore entry
-    await client.del(`lore:${id}`);
-
-    console.log(`✅ Deleted lore entry: ${id}`);
-    return true;
-  } catch (error) {
-    console.error("❌ Failed to delete lore entry:", error);
-    return false;
   }
 }
 

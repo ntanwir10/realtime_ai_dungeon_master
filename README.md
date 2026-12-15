@@ -539,7 +539,7 @@ docker buildx build --platform linux/arm64 -t ai-dungeon-frontend ./frontend
 - **Production optimizations**: Health checks, restart policies
 - **Only nginx is the public entry point (port 5173)**: it proxies `/api` and `/socket.io` to the backend; the backend and Redis ports are not published
 - **Settings**: `cp backend/.env.production.example backend/.env.production`, then set `OPENAI_API_KEY` (and optionally `ADMIN_TOKEN`). `backend/.env.production` is gitignored so the real key is never committed
-- **Deploy**: `docker compose -f docker-compose.prod.yml up -d --build` or `scripts/deploy.sh`. The script checks the OpenAI key with a free call before it stops anything, and fails if lore wasn't seeded
+- **Deploy**: `docker compose -f docker-compose.prod.yml up -d --build` or `scripts/deploy.sh`. The script checks the OpenAI key with a free call, builds before it replaces the running containers (a failed build leaves the old deployment up), and fails if lore wasn't seeded
 - **Service dependencies**: Proper startup order
 
 #### **docker-bake.hcl (Multi-Platform)**
@@ -683,7 +683,7 @@ Creates a new game session. No request body.
 
 ##### `GET /api/sessions`
 
-Lists active sessions, sorted by `lastActivity` (newest first).
+Lists the 50 most recently active sessions, sorted by `lastActivity` (newest first).
 
 ```json
 {
@@ -743,7 +743,7 @@ Returns `{ "success": true, "lore": [...] }` (embeddings are not included).
 Body: `{ "type", "title", "content", "tags"? }`. Requires `Authorization: Bearer <ADMIN_TOKEN>`.
 
 - `201` `{ "success": true, "id": "..." }`
-- `400` - `type`, `title` or `content` missing
+- `400` - `type` (max 40 characters), `title` (max 200) or `content` (max 4000) missing or not a string, or `tags` not a list of at most 20 short strings
 - `403` - `ADMIN_TOKEN` is not set on the server (endpoint disabled) or the token is wrong
 
 ---
@@ -792,6 +792,8 @@ The application uses Socket.IO for real-time communication. All events are prefi
 - The server replies with `game:joined` (below), or `game:error`:
   - `{ "message": "Session ID is required" }`
   - `{ "message": "Session not found or inactive", "code": "SESSION_NOT_FOUND" }`
+  - `{ "message": "This session is full (max 50 players)", "code": "SESSION_FULL" }` - each session keeps at most 50 distinct players (returning players always get back in)
+  - `RATE_LIMITED` - more than 60 joins per minute per IP
 
 ---
 
@@ -866,7 +868,7 @@ Then the DM's answer:
 
 ##### `game:error`
 
-`{ "message", "code"?, "timestamp" }`. Codes are listed under `game:join` and `game:command` above: `SESSION_NOT_FOUND`, `RATE_LIMITED`, `DM_BUSY`.
+`{ "message", "code"?, "timestamp" }`. Codes are listed under `game:join` and `game:command` above: `SESSION_NOT_FOUND`, `SESSION_FULL`, `RATE_LIMITED`, `DM_BUSY`.
 
 ---
 
@@ -887,7 +889,8 @@ If the AI fails, players receive a single fallback narrative flagged with `error
 ### Authentication & Security
 
 - Session delete is owner-only (`X-Owner-Token`); lore editing is admin-only (`ADMIN_TOKEN`, disabled when unset).
-- Per-IP limits: REST (see above), 5 session creations per 5 minutes, 20 game commands per minute, and at most 20 concurrent sockets per IP.
+- Per-IP limits: REST (see above), 5 session creations per 5 minutes, 60 joins and 20 game commands per minute, and at most 20 concurrent sockets per IP.
+- Player text reaches the AI as quoted, single-line data, with the DM's rules in a separate system message.
 - JSON request bodies are capped at 100 KB.
 - CORS: `FRONTEND_URL` can add an extra allowed origin.
 - React escapes all rendered text, and no HTML is rendered from user or model input.

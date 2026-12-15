@@ -1,9 +1,10 @@
 services:
   redis:
-    # Redis 8 includes the JSON module the lore store needs
+    # Redis 8 includes the JSON and Search modules the lore store needs
     image: redis:8.2.12-bookworm
+    # Localhost only: this Redis has no password
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     restart: unless-stopped
@@ -13,7 +14,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     env_file:
       - ./backend/.env
     environment:

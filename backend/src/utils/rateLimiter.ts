@@ -53,17 +53,22 @@ export const loreLimiter = createRateLimiter(
   "Too many lore operations. Please wait before making more changes."
 );
 
-// Every game command costs an OpenAI call, so commands share one budget per client IP
-// across all of that client's sockets (in Redis, so it also holds across restarts).
+// Socket events skip the REST limiters, so each kind gets one budget per client IP across all
+// of that client's sockets (in Redis, so it also holds across restarts). Every game command
+// costs an OpenAI call; every join costs several Redis writes and a room broadcast.
 export const COMMANDS_PER_MINUTE = 20;
+export const JOINS_PER_MINUTE = 60;
 
-export async function allowCommand(ip: string): Promise<boolean> {
-  const key = `ratelimit:commands:${ip}`;
+async function withinBudget(kind: string, ip: string, perMinute: number): Promise<boolean> {
+  const key = `ratelimit:${kind}:${ip}`;
   const [, count] = await getClient()
     .multi()
-    // Start the 60s window only if none is running, then count this command
+    // Start the 60s window only if none is running, then count this event
     .set(key, 0, { condition: "NX", expiration: { type: "EX", value: 60 } })
     .incr(key)
     .exec();
-  return Number(count) <= COMMANDS_PER_MINUTE;
+  return Number(count) <= perMinute;
 }
+
+export const allowCommand = (ip: string) => withinBudget("commands", ip, COMMANDS_PER_MINUTE);
+export const allowJoin = (ip: string) => withinBudget("joins", ip, JOINS_PER_MINUTE);

@@ -22,9 +22,13 @@ if ! docker info > /dev/null 2>&1; then
     exit 1
 fi
 
-# Check if docker-compose is available
-if ! command -v docker-compose &> /dev/null; then
-    echo -e "${RED}❌ docker-compose is not installed. Please install it and try again.${NC}"
+# Compose v2 is "docker compose"; fall back to the standalone docker-compose
+if docker compose version > /dev/null 2>&1; then
+    COMPOSE=(docker compose -f "$COMPOSE_FILE")
+elif command -v docker-compose &> /dev/null; then
+    COMPOSE=(docker-compose -f "$COMPOSE_FILE")
+else
+    echo -e "${RED}❌ Docker Compose is not installed. Please install it and try again.${NC}"
     exit 1
 fi
 
@@ -53,9 +57,10 @@ echo -e "${GREEN}✅ OpenAI key accepted${NC}"
 
 # Build and start services
 echo -e "${YELLOW}🔨 Building and starting services...${NC}"
-docker-compose -f $COMPOSE_FILE down --remove-orphans
-docker-compose -f $COMPOSE_FILE build --no-cache
-docker-compose -f $COMPOSE_FILE up -d
+# Build before touching the running stack: if the build fails, the old deployment keeps serving.
+# "up" then replaces only the containers whose image or config changed.
+"${COMPOSE[@]}" build --no-cache
+"${COMPOSE[@]}" up -d --remove-orphans
 
 # Wait for services to be healthy
 echo -e "${YELLOW}⏳ Waiting for services to be healthy...${NC}"
@@ -65,7 +70,7 @@ sleep 30
 echo -e "${YELLOW}🔍 Checking service health...${NC}"
 
 # Check Redis
-if docker-compose -f $COMPOSE_FILE exec -T redis redis-cli ping | grep -q "PONG"; then
+if "${COMPOSE[@]}" exec -T redis redis-cli ping | grep -q "PONG"; then
     echo -e "${GREEN}✅ Redis is healthy${NC}"
 else
     echo -e "${RED}❌ Redis is not healthy${NC}"
@@ -93,7 +98,7 @@ fi
 if curl -fsS http://localhost:5173/api/lore 2>/dev/null | grep -q '"title"'; then
     echo -e "${GREEN}✅ Lore is seeded${NC}"
 else
-    echo -e "${RED}❌ No lore: seeding failed. See: docker-compose -f $COMPOSE_FILE logs backend${NC}"
+    echo -e "${RED}❌ No lore: seeding failed. See: ${COMPOSE[*]} logs backend${NC}"
     exit 1
 fi
 
@@ -104,4 +109,4 @@ echo -e "${GREEN}📊 Health Check: http://localhost:5173/api/health${NC}"
 
 # Show logs
 echo -e "${YELLOW}📋 Recent logs:${NC}"
-docker-compose -f $COMPOSE_FILE logs --tail=20
+"${COMPOSE[@]}" logs --tail=20

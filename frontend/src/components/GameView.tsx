@@ -159,6 +159,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
         console.log("✅ Joined session:", data.sessionId);
         myPlayerId = data.playerId;
         setLastSession(data.sessionId);
+        setError("");
         setCharacters(data.characters ?? {});
         // Replace rather than append, so rejoining after a reconnect doesn't duplicate
         setStory(
@@ -192,6 +193,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
           append(toEntry("DM", "narrative", data.narrative, data.timestamp));
           if (data.characters) setCharacters(data.characters);
           setIsLoading(false);
+          setError(""); // e.g. a "DM is busy" notice is stale once the DM has answered
 
           if (data.error) {
             showWarning("AI response may be incomplete due to an error");
@@ -238,7 +240,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
         setError(data.message);
         setIsLoading(false);
         showError(data.message);
-        if (data.code === "SESSION_NOT_FOUND") onExit();
+        if (data.code === "SESSION_NOT_FOUND" || data.code === "SESSION_FULL") onExit();
       }
     );
 
@@ -312,10 +314,15 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
     [isConnected, showError, showInfo]
   );
 
-  const copySessionId = () => {
-    navigator.clipboard.writeText(
-      `${window.location.origin}${window.location.pathname}?session=${sessionId}`
-    );
+  const copySessionId = async () => {
+    const link = `${window.location.origin}${window.location.pathname}?session=${sessionId}`;
+    try {
+      // navigator.clipboard only exists on https and localhost, and the browser may refuse
+      await navigator.clipboard.writeText(link);
+    } catch {
+      showError(`Couldn't copy the link. Share it by hand: ${link}`);
+      return;
+    }
     setCopied(true);
     showSuccess("Invite link copied to clipboard!");
     setTimeout(() => setCopied(false), 2000);

@@ -9,13 +9,10 @@ import {
   sessionCreationLimiter,
   loreLimiter,
   allowCommand,
+  allowJoin,
   COMMANDS_PER_MINUTE,
 } from "./utils/rateLimiter.js";
-import {
-  errorHandler,
-  asyncHandler,
-  socketErrorHandler,
-} from "./utils/errorHandler.js";
+import { errorHandler, asyncHandler } from "./utils/errorHandler.js";
 import {
   createGameSession,
   getAIResponse,
@@ -29,6 +26,7 @@ import {
   getActiveSessions,
   getSessionDetails,
   joinSession,
+  MAX_PLAYERS_PER_SESSION,
   leaveSession,
   deleteSession,
   cleanupAllSubscribers,
@@ -53,14 +51,15 @@ try {
 
 const app = express();
 const httpServer = createServer(app);
+const allowedOrigins = [
+  "http://localhost:5173",
+  "http://localhost:5174",
+  "http://localhost:5175",
+  process.env.FRONTEND_URL || "http://localhost:5173",
+];
 const io = new Server(httpServer, {
   cors: {
-    origin: [
-      "http://localhost:5173",
-      "http://localhost:5174",
-      "http://localhost:5175",
-      process.env.FRONTEND_URL || "http://localhost:5173",
-    ],
+    origin: allowedOrigins,
     methods: ["GET", "POST", "DELETE", "OPTIONS"],
     credentials: true,
   },
@@ -102,15 +101,21 @@ const playerIdFrom = (socket: Socket, key: unknown): string =>
     ? createHash("sha256").update(key).digest("hex").slice(0, 16)
     : socket.id;
 
+// Take a player out of a session's list and tell the room, unless the same player is still
+// there in another tab (one player key per browser). The leaving socket is no longer in the room.
+async function leaveUnlessStillHere(sessionId: string, playerId: string) {
+  const stillHere = (await io.in(sessionId).fetchSockets()).some(
+    (other) => other.data.playerId === playerId
+  );
+  if (stillHere) return;
+  await leaveSession(sessionId, playerId);
+  io.to(sessionId).emit("game:player_left", { playerId, sessionId, timestamp: Date.now() });
+}
+
 // CORS middleware
 app.use(
   cors({
-    origin: [
-      "http://localhost:5173",
-      "http://localhost:5174",
-      "http://localhost:5175",
-      process.env.FRONTEND_URL || "http://localhost:5173",
-    ],
+    origin: allowedOrigins,
     credentials: true,
     methods: ["GET", "POST", "DELETE", "OPTIONS"],
   })
@@ -343,17 +348,27 @@ async function startServer() {
           });
         }
 
-        const { type, title, content, tags } = req.body;
+        const { type, title, content, tags = [] } = req.body ?? {};
+        const isText = (v: unknown, max: number) =>
+          typeof v === "string" && v.trim().length > 0 && v.length <= max;
 
-        if (!type || !title || !content) {
+        // Content must also fit the embedding model's input limit
+        if (!isText(type, 40) || !isText(title, 200) || !isText(content, 4000)) {
           return res.status(400).json({
             success: false,
-            message: "Type, title, and content are required",
+            message:
+              "Type (max 40 characters), title (max 200) and content (max 4000) are required strings",
+          });
+        }
+        if (!Array.isArray(tags) || tags.length > 20 || !tags.every((t) => isText(t, 40))) {
+          return res.status(400).json({
+            success: false,
+            message: "Tags must be a list of at most 20 short strings",
           });
         }
 
         const { createLoreEntry } = await import("./loreService.js");
-        const id = await createLoreEntry(type, title, content, tags || []);
+        const id = await createLoreEntry(type, title, content, tags);
 
         res.status(201).json({
           success: true,
@@ -427,16 +442,20 @@ async function startServer() {
         `🔌 Socket connected: ${socket.id} (not yet joined any session)`
       );
 
-      // Handle connection errors
-      socket.on("connect_error", (error) => {
-        socketErrorHandler(socket, error);
-      });
-
       socket.on("game:join", async (data: { sessionId: string; playerKey?: string }) => {
         try {
-          if (typeof data?.sessionId !== "string" || !data.sessionId) {
+          if (typeof data?.sessionId !== "string" || !data.sessionId || data.sessionId.length > 64) {
             socket.emit("game:error", {
               message: "Session ID is required",
+              timestamp: Date.now(),
+            });
+            return;
+          }
+
+          if (!(await allowJoin(socketIp(socket)))) {
+            socket.emit("game:error", {
+              message: "Too many joins from your address. Please wait a moment.",
+              code: "RATE_LIMITED",
               timestamp: Date.now(),
             });
             return;
@@ -449,12 +468,19 @@ async function startServer() {
 
           // Join the session in Redis
           const joined = await joinSession(data.sessionId, playerId);
-          if (!joined) {
+          if (joined !== "ok") {
             socket.emit("game:error", {
-              message: "Session not found or inactive",
-              code: "SESSION_NOT_FOUND",
+              ...(joined === "full"
+                ? { message: `This session is full (max ${MAX_PLAYERS_PER_SESSION} players)`, code: "SESSION_FULL" }
+                : { message: "Session not found or inactive", code: "SESSION_NOT_FOUND" }),
               timestamp: Date.now(),
             });
+            return;
+          }
+          // The tab closed while we were adding it: its disconnect handler ran before
+          // socket.data was set, so take it out here instead of leaving a ghost player
+          if (socket.disconnected) {
+            await leaveUnlessStillHere(data.sessionId, playerId);
             return;
           }
 
@@ -462,12 +488,7 @@ async function startServer() {
           const previous = socket.data.sessionId;
           if (previous && previous !== data.sessionId) {
             socket.leave(previous);
-            await leaveSession(previous, playerId);
-            socket.to(previous).emit("game:player_left", {
-              playerId,
-              sessionId: previous,
-              timestamp: Date.now(),
-            });
+            await leaveUnlessStillHere(previous, playerId);
           }
 
           socket.join(data.sessionId);
@@ -598,18 +619,7 @@ async function startServer() {
             `🔌 Player ${playerId} disconnected from session: ${sessionId} - Reason: ${reason}`
           );
           try {
-            // The same player may still be here in another tab (one player key per browser)
-            const stillHere = (await io.in(sessionId).fetchSockets()).some(
-              (other) => other.data.playerId === playerId
-            );
-            if (!stillHere) {
-              await leaveSession(sessionId, playerId);
-              socket.to(sessionId).emit("game:player_left", {
-                playerId,
-                sessionId,
-                timestamp: Date.now(),
-              });
-            }
+            await leaveUnlessStillHere(sessionId, playerId);
           } catch (error) {
             console.error("❌ Error leaving session:", error);
           }

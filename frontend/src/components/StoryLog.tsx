@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -13,6 +14,12 @@ interface StoryLogProps {
 }
 
 function StoryLog({ story }: StoryLogProps) {
+  const endRef = useRef<HTMLDivElement>(null);
+  // Keep the newest entry in view; "nearest" scrolls the log, not the page, when it can
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "nearest" });
+  }, [story.length]);
+
   if (story.length === 0) {
     return (
       <div className="flex items-center justify-center h-full text-muted-foreground">
@@ -28,7 +35,7 @@ function StoryLog({ story }: StoryLogProps) {
 
   return (
     <ScrollArea className="h-full">
-      <div className="space-y-4 pr-4">
+      <div className="space-y-4 pr-4" aria-live="polite">
         {story.map((update, index) => (
           <Card key={index} className="border-l-4 border-l-primary">
             <CardContent className="p-4">
@@ -46,6 +53,7 @@ function StoryLog({ story }: StoryLogProps) {
             </CardContent>
           </Card>
         ))}
+        <div ref={endRef} />
       </div>
     </ScrollArea>
   );

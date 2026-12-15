@@ -276,19 +276,11 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
 
                 {/* Session Count Indicator */}
                 {!loading && filteredSessions.length > 0 && (
-                  <div
-                    className={`mb-4 text-sm ${
-                      sessions.length === 0
-                        ? "text-red-600 dark:text-red-400"
-                        : "text-green-600 dark:text-green-400"
-                    }`}
-                  >
+                  <div className="mb-4 text-sm text-green-600 dark:text-green-400">
                     {searchTerm
                       ? `Found ${filteredSessions.length} matching session${
                           filteredSessions.length !== 1 ? "s" : ""
                         }`
-                      : sessions.length === 0
-                      ? "No active sessions found"
                       : `Found ${sessions.length} active session${
                           sessions.length !== 1 ? "s" : ""
                         }`}

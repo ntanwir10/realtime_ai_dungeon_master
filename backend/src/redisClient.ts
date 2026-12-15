@@ -134,7 +134,10 @@ class RedisManager {
 
   private async resubscribeAll() {
     for (const [channel, listener] of this.channels) {
-      await this.subscriber.subscribe(channel, listener);
+      // One failure must not leave the remaining sessions without updates
+      await this.subscriber
+        .subscribe(channel, listener)
+        .catch((error) => console.error(`❌ Failed to resubscribe to ${channel}:`, error));
     }
   }
 
