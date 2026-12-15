@@ -113,6 +113,12 @@ const NEW_CHARACTER: Character = {
 };
 const MAX_ITEMS = 30;
 export const MAX_PLAYERS_PER_SESSION = 50;
+// Check the cap and add in one atomic step, so joins racing for the last place (even two tabs
+// of the same player) can't overshoot it. Someone already in, e.g. in another tab, always gets in.
+const JOIN_IF_ROOM = `
+if redis.call("SISMEMBER", KEYS[1], ARGV[1]) == 1 then return 1 end
+if redis.call("SCARD", KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+return redis.call("SADD", KEYS[1], ARGV[1])`;
 const MAX_LISTED_SESSIONS = 50;
 
 const charactersKey = (sessionId: string) => `game:${sessionId}:characters`;
@@ -631,22 +637,14 @@ export async function joinSession(
     }
 
     // Everyone in the session goes into each prompt, so cap how many are in at once. Counting
-    // only present players means fake keys can't fill a session for good. Someone already in
-    // (e.g. in another tab) always gets in.
-    // shortcut: check-then-add, so joins racing at the cap can overshoot it slightly (bounded by
-    // the per-IP join and socket limits)
-    const playersKey = `game:${sessionId}:players`;
-    const [isIn, count] = await client
-      .multi()
-      .sIsMember(playersKey, playerId)
-      .sCard(playersKey)
-      .exec();
-    if (!Number(isIn) && Number(count) >= MAX_PLAYERS_PER_SESSION) {
+    // only present players means fake keys can't fill a session for good.
+    const joined = await client.eval(JOIN_IF_ROOM, {
+      keys: [`game:${sessionId}:players`],
+      arguments: [playerId, String(MAX_PLAYERS_PER_SESSION)],
+    });
+    if (Number(joined) !== 1) {
       return "full";
     }
-
-    // Add player to session
-    await client.sAdd(`game:${sessionId}:players`, playerId);
     // New players start with a fresh character; returning players keep theirs
     await client.hSetNX(charactersKey(sessionId), playerId, JSON.stringify(NEW_CHARACTER));
     await touchSession(sessionId);

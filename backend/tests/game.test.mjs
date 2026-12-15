@@ -61,6 +61,7 @@ const fakeOpenAI = http.createServer((req, res) => {
 
 let server;
 let redis;
+let backendOutput = ""; // everything the backend logs, for tests that check recovery
 const sockets = [];
 
 // Socket client that records everything it receives
@@ -127,11 +128,10 @@ before(async () => {
       NODE_ENV: "test",
     },
   });
-  let output = "";
-  server.stdout.on("data", (d) => (output += d));
-  server.stderr.on("data", (d) => (output += d));
-  for (let i = 0; i < 100 && !output.includes("Server listening"); i++) await sleep(200);
-  assert.ok(output.includes("Server listening"), `backend did not start:\n${output}`);
+  server.stdout.on("data", (d) => (backendOutput += d));
+  server.stderr.on("data", (d) => (backendOutput += d));
+  for (let i = 0; i < 100 && !backendOutput.includes("Server listening"); i++) await sleep(200);
+  assert.ok(backendOutput.includes("Server listening"), `backend did not start:\n${backendOutput}`);
 });
 
 after(async () => {
@@ -339,6 +339,32 @@ test("a session holds 50 players at once; someone already in still gets in", asy
   now.close();
 });
 
+test("joins racing for the last place: exactly one gets in", async () => {
+  const key = `game:${pair.sessionId}:players`;
+  // The last test's sockets leave asynchronously
+  for (let i = 0; i < 40 && (await redis.sCard(key)) !== 49; i++) await sleep(50);
+  assert.equal(await redis.sCard(key), 49);
+  const racers = [await connect(), await connect(), await connect()];
+  for (const s of racers) s.emit("game:join", { sessionId: pair.sessionId, playerKey: newKey() });
+  const outcome = async (s) => {
+    for (let i = 0; i < 100; i++) {
+      const m = s.inbox.find((x) => x.event === "game:joined" || x.event === "game:error");
+      if (m) return m.event === "game:joined" ? "joined" : m.data.code;
+      await sleep(50);
+    }
+  };
+  const results = await Promise.all(racers.map(outcome));
+  assert.deepEqual(results.sort(), ["SESSION_FULL", "SESSION_FULL", "joined"]);
+  assert.equal(await redis.sCard(key), 50);
+  // Two tabs of the same new player at a full session: both refused, nobody half-joined
+  const playerKey = newKey();
+  const tabs = [await connect(), await connect()];
+  for (const s of tabs) s.emit("game:join", { sessionId: pair.sessionId, playerKey });
+  assert.deepEqual(await Promise.all(tabs.map(outcome)), ["SESSION_FULL", "SESSION_FULL"]);
+  assert.equal(await redis.sCard(key), 50);
+  [...racers, ...tabs].forEach((s) => s.close());
+});
+
 test("joins have a per-IP budget of 60 a minute", async () => {
   await clearLimit("joins");
   const s = await connect();
@@ -349,6 +375,29 @@ test("joins have a per-IP budget of 60 a minute", async () => {
   assert.equal(errors().filter((c) => c === "RATE_LIMITED").length, 1);
   await clearLimit("joins");
   s.close();
+});
+
+test("after a forced Redis reconnect whose resubscribe is refused, updates still arrive", async () => {
+  const [a] = pair;
+  const start = backendOutput.length;
+  const seen = (text) => backendOutput.includes(text, start);
+  // Freeze Redis long enough that the subscriber's watchdog PING (every 5s, 3s timeout) hangs
+  // and it forces a fresh connection. The ACL change waits behind the pause, so it lands after
+  // the old connection is gone and before the new one resubscribes, which is then refused.
+  await redis.sendCommand(["CLIENT", "PAUSE", "10000", "ALL"]);
+  try {
+    await redis.sendCommand(["ACL", "SETUSER", "default", "-subscribe"]);
+    for (let i = 0; i < 200 && !seen("NOPERM"); i++) await sleep(50);
+    const redisLog = () => backendOutput.slice(start).split("\n").filter((l) => /watchdog|subscri|Redis/i.test(l)).slice(0, 12).join("\n");
+    assert.ok(seen("subscriber stopped answering") && seen("NOPERM"), `expected a forced reconnect and a refused resubscribe. Backend:\n${redisLog()}`);
+  } finally {
+    await redis.sendCommand(["ACL", "SETUSER", "default", "+subscribe"]);
+  }
+  // node-redis keeps reconnecting until its resubscribe succeeds (backoff up to 5s)
+  for (let i = 0; i < 200 && !seen("Redis subscriber reconnected by the watchdog"); i++) await sleep(50);
+  a.inbox.length = 0;
+  await redis.publish(`game:${pair.sessionId}:updates`, JSON.stringify({ type: "narrative", narrative: "after-resubscribe-probe" }));
+  await waitFor(a, "game:update", (d) => d.narrative === "after-resubscribe-probe", 5000);
 });
 
 test("each IP is capped at 20 sockets", async () => {
