@@ -792,7 +792,7 @@ The application uses Socket.IO for real-time communication. All events are prefi
 - The server replies with `game:joined` (below), or `game:error`:
   - `{ "message": "Session ID is required" }`
   - `{ "message": "Session not found or inactive", "code": "SESSION_NOT_FOUND" }`
-  - `{ "message": "This session is full (max 50 players)", "code": "SESSION_FULL" }` - each session keeps at most 50 distinct players (returning players always get back in)
+  - `{ "message": "This session is full (max 50 players)", "code": "SESSION_FULL" }` - a session holds at most 50 players at once; someone already in it (for example in another tab) always gets in
   - `RATE_LIMITED` - more than 60 joins per minute per IP
 
 ---
@@ -833,7 +833,7 @@ The application uses Socket.IO for real-time communication. All events are prefi
 ```
 
 - `history`: the last 50 entries. DM replies use `playerId: "DM"`; `action` is `"command"` or `"narrative"`.
-- `characters`: location, HP and inventory per player id.
+- `characters`: location, HP and inventory per player id, for the players currently in the session (players who left keep theirs for when they return).
 
 ##### `game:update`
 

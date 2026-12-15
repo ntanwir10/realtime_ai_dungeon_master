@@ -348,7 +348,8 @@ async function startServer() {
           });
         }
 
-        const { type, title, content, tags = [] } = req.body ?? {};
+        const { type, title, content } = req.body ?? {};
+        const tags = req.body?.tags ?? [];
         const isText = (v: unknown, max: number) =>
           typeof v === "string" && v.trim().length > 0 && v.length <= max;
 
@@ -477,18 +478,22 @@ async function startServer() {
             });
             return;
           }
-          // The tab closed while we were adding it: its disconnect handler ran before
-          // socket.data was set, so take it out here instead of leaving a ghost player
-          if (socket.disconnected) {
-            await leaveUnlessStillHere(data.sessionId, playerId);
-            return;
-          }
-
-          // Switching sessions: leave the previous room and players set
+          // Switching sessions: leave the previous room and players set. Forget it first, so a
+          // disconnect during this leave doesn't repeat it.
           const previous = socket.data.sessionId;
           if (previous && previous !== data.sessionId) {
             socket.leave(previous);
-            await leaveUnlessStillHere(previous, playerId);
+            socket.data.sessionId = undefined;
+            await leaveUnlessStillHere(previous, socket.data.playerId ?? playerId);
+          }
+
+          // The tab closed while we were adding it, and its disconnect handler didn't know about
+          // this session: take the player out here instead of leaving a ghost
+          if (socket.disconnected) {
+            if (socket.data.sessionId !== data.sessionId) {
+              await leaveUnlessStillHere(data.sessionId, playerId);
+            }
+            return;
           }
 
           socket.join(data.sessionId);

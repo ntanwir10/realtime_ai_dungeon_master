@@ -117,12 +117,19 @@ const MAX_LISTED_SESSIONS = 50;
 
 const charactersKey = (sessionId: string) => `game:${sessionId}:characters`;
 
+// The party: characters of the players in the session now (bounded by the player cap), plus
+// any ids asked for. Players who left keep their character for when they come back.
 export async function getCharacters(
-  sessionId: string
+  sessionId: string,
+  include: string[] = []
 ): Promise<Record<string, Character>> {
-  const raw = await getClient().hGetAll(charactersKey(sessionId));
+  const client = getClient();
+  const present = await client.sMembers(`game:${sessionId}:players`);
+  const ids = [...new Set([...present, ...include])];
+  if (!ids.length) return {};
+  const values = await client.hmGet(charactersKey(sessionId), ids);
   return Object.fromEntries(
-    Object.entries(raw).map(([id, json]) => [id, JSON.parse(json) as Character])
+    ids.flatMap((id, i) => (values[i] ? [[id, JSON.parse(values[i]!) as Character]] : []))
   );
 }
 
@@ -356,7 +363,8 @@ export async function getAIResponse(
         () => getSessionHistory(sessionId, HISTORY_TURNS * 2),
         "Get game history"
       ),
-      retryOperation(() => getCharacters(sessionId), "Get characters"),
+      // Always include the actor, so a missing players entry can't reset their character
+      retryOperation(() => getCharacters(sessionId, [playerId]), "Get characters"),
     ]);
 
     await logEvent(sessionId, playerId, { action: "command", target: command });
@@ -436,7 +444,10 @@ ${loreContext}`;
         .exec();
     }
     // Re-read so players who joined while the DM was answering stay in everyone's party list
-    const partyNow = { ...(await getCharacters(sessionId)), [playerId]: updated };
+    // The turn is saved by now, so a failed read falls back to the earlier party rather than
+    // telling players to retry (which would apply the turn twice)
+    const current = await getCharacters(sessionId, [playerId]).catch(() => characters);
+    const partyNow = { ...current, [playerId]: updated };
     await retryOperation(
       () => publish({ type: "narrative", narrative, characters: partyNow }),
       "Publish narrative"
@@ -619,14 +630,18 @@ export async function joinSession(
       return "not_found";
     }
 
-    // Every player ever joined has a character that goes into each prompt, and player keys
-    // are free to make, so cap the distinct players per session
-    const [known, count] = await client
+    // Everyone in the session goes into each prompt, so cap how many are in at once. Counting
+    // only present players means fake keys can't fill a session for good. Someone already in
+    // (e.g. in another tab) always gets in.
+    // shortcut: check-then-add, so joins racing at the cap can overshoot it slightly (bounded by
+    // the per-IP join and socket limits)
+    const playersKey = `game:${sessionId}:players`;
+    const [isIn, count] = await client
       .multi()
-      .hExists(charactersKey(sessionId), playerId)
-      .hLen(charactersKey(sessionId))
+      .sIsMember(playersKey, playerId)
+      .sCard(playersKey)
       .exec();
-    if (!Number(known) && Number(count) >= MAX_PLAYERS_PER_SESSION) {
+    if (!Number(isIn) && Number(count) >= MAX_PLAYERS_PER_SESSION) {
       return "full";
     }
 
