@@ -356,7 +356,13 @@ test("joins racing for the last place: exactly one gets in", async () => {
   const results = await Promise.all(racers.map(outcome));
   assert.deepEqual(results.sort(), ["SESSION_FULL", "SESSION_FULL", "joined"]);
   assert.equal(await redis.sCard(key), 50);
-  racers.forEach((s) => s.close());
+  // Two tabs of the same new player at a full session: both refused, nobody half-joined
+  const playerKey = newKey();
+  const tabs = [await connect(), await connect()];
+  for (const s of tabs) s.emit("game:join", { sessionId: pair.sessionId, playerKey });
+  assert.deepEqual(await Promise.all(tabs.map(outcome)), ["SESSION_FULL", "SESSION_FULL"]);
+  assert.equal(await redis.sCard(key), 50);
+  [...racers, ...tabs].forEach((s) => s.close());
 });
 
 test("joins have a per-IP budget of 60 a minute", async () => {
