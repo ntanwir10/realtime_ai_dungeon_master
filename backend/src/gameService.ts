@@ -167,9 +167,11 @@ const namesKey = (sessionId: string) => `game:${sessionId}:names`;
 const sceneKey = (sessionId: string) => `game:${sessionId}:scene`;
 
 // Missing or corrupt means no enemies
+// A read error propagates: an empty scene saved over live enemies is worse than a failed round
 export async function getScene(sessionId: string): Promise<Scene> {
+  const raw = await getClient().get(sceneKey(sessionId));
   try {
-    const t = JSON.parse((await getClient().get(sceneKey(sessionId))) ?? "");
+    const t = JSON.parse(raw ?? "");
     return Array.isArray(t.enemies) && Number.isInteger(t.nextId) ? t : emptyScene();
   } catch {
     return emptyScene();
@@ -277,12 +279,10 @@ return 1`;
 
 // Shop and potion: the checks in order, then one compare-and-set write. Gold and items live in
 // one JSON value, so a purchase can't duplicate either; a race just fails with TRY_AGAIN.
-// shortcut: a write landing the instant a round starts resolving can be overwritten by that round
-// (lost, never duplicated); take a per-session lock if that ever matters
 export async function changeCharacter(
   sessionId: string,
   playerId: string,
-  opts: { shop: boolean; resolving: () => boolean },
+  opts: { shop: boolean },
   run: (character: Character) => ItemResult
 ): Promise<ItemResult | { ok: false; code: string; error: string }> {
   const fail = (code: string, error: string) => ({ ok: false as const, code, error });
@@ -291,7 +291,6 @@ export async function changeCharacter(
   const character = parseCharacter(raw);
   if (!raw || !character) return fail("NO_CHARACTER", "Create your character first");
   if ((await getQuest(sessionId))?.status !== "active") return fail("QUEST_OVER", "The adventure is over.");
-  if (opts.resolving()) return fail("ROUND_RESOLVING", "Wait until the DM finishes this round.");
   if (opts.shop) {
     if (isDown(character)) return fail("DOWNED", "You're unconscious. A teammate can help you back up.");
     if ((await getScene(sessionId)).enemies.length) return fail("SHOP_CLOSED", "The shop is closed during a fight.");
@@ -421,7 +420,8 @@ function parseChecks(content: string, actingLabels: string[]): Map<string, Plann
       checks.set(c.player, { stat: c.stat, dc: Number(c.dc), reason: typeof c.reason === "string" ? c.reason : "", target: typeof c.target === "string" ? c.target : "none" });
     }
   }
-  return checks;
+  // A player the referee skipped would read as "no roll" (a success)
+  return actingLabels.every((l) => checks.has(l)) ? checks : null;
 }
 
 // Model output: at most 3 short single-line strings
@@ -436,7 +436,7 @@ export async function getSuggestions(sessionId: string): Promise<string[]> {
   }
 }
 
-// Model output is still untrusted input: fall back to plain narrative if it isn't valid JSON
+// Model output is still untrusted input: a reply that isn't a whole JSON object is incomplete
 function parseRound(content: string): {
   narrative: string;
   changes: (Change & { player: string })[];
@@ -444,9 +444,12 @@ function parseRound(content: string): {
   newEnemies: { name: unknown; hp: unknown }[];
   enemiesGone: string[];
   suggestions: string[];
+  // false when the reply wasn't a whole JSON object (e.g. cut off at max_tokens)
+  complete: boolean;
 } {
   try {
     const t = JSON.parse(content);
+    if (!t || typeof t !== "object") throw new Error("not an object");
     const strings = (v: unknown) => (Array.isArray(v) ? v.filter((i): i is string => typeof i === "string").slice(0, 10) : []);
     return {
       narrative: typeof t.narrative === "string" ? t.narrative : content,
@@ -466,11 +469,10 @@ function parseRound(content: string): {
       newEnemies: Array.isArray(t.new_enemies) ? t.new_enemies.filter((e: unknown) => !!e && typeof e === "object") : [],
       enemiesGone: strings(t.enemies_gone),
       suggestions: cleanSuggestions(t.suggestions),
+      complete: true,
     };
   } catch {
-    // A reply cut off at max_tokens is half a JSON object: don't show that to players
-    const cutOff = content.trimStart().startsWith("{");
-    return { narrative: cutOff ? "The DM lost the thread there. Try that again." : content, changes: [], questComplete: false, newEnemies: [], enemiesGone: [], suggestions: [] };
+    return { narrative: "", changes: [], questComplete: false, newEnemies: [], enemiesGone: [], suggestions: [], complete: false };
   }
 }
 
@@ -505,18 +507,35 @@ export async function getQuest(sessionId: string): Promise<Quest | null> {
   return { campaign: id, title, goal, status: statusOf(state), rounds: Number(state.rounds) || 0, summary: state.summary ?? "" };
 }
 
-// Only an active quest changes status, atomically, and a deleted session isn't recreated
-const END_QUEST = `
-if redis.call("HGET", KEYS[1], "quest_status") ~= "active" then return 0 end
-redis.call("HSET", KEYS[1], "quest_status", ARGV[1])
-return 1`;
 const FALLEN = "The party has fallen. The quest is lost.";
 
-// Defeat outside a round: the last standing player left, so everyone still present is down
+// Defeat outside a round, in one step so a revive can't slip in between the read and the write.
+// KEYS: state, players, characters. Only an active quest ends (sessions from before quests have
+// no quest_status), a deleted session isn't recreated, and old-format values count as no character.
+const LOSE_IF_FALLEN = `
+if redis.call("EXISTS", KEYS[1]) == 0 then return 0 end
+local s = redis.call("HGET", KEYS[1], "quest_status")
+if s and s ~= "active" then return 0 end
+local counted = 0
+for _, id in ipairs(redis.call("SMEMBERS", KEYS[2])) do
+  local raw = redis.call("HGET", KEYS[3], id)
+  if raw then
+    local ok, c = pcall(cjson.decode, raw)
+    if ok and type(c) == "table" and type(c.name) == "string" then
+      if type(c.hp) == "number" and c.hp > 0 then return 0 end
+      counted = counted + 1
+    end
+  end
+end
+if counted == 0 then return 0 end
+redis.call("HSET", KEYS[1], "quest_status", "lost")
+return 1`;
+
+// The last standing player left, so everyone still present is down
 export async function loseIfPartyFallen(sessionId: string): Promise<void> {
-  const members = Object.values(await getCharacters(sessionId));
-  if (!members.length || !members.every(isDown)) return;
-  const ended = await getClient().eval(END_QUEST, { keys: [`game:${sessionId}:state`], arguments: ["lost"] });
+  const ended = await getClient().eval(LOSE_IF_FALLEN, {
+    keys: [`game:${sessionId}:state`, `game:${sessionId}:players`, charactersKey(sessionId)],
+  });
   if (Number(ended) !== 1) return;
   await logEvent(sessionId, "System", { action: "system", target: FALLEN });
   await publishUpdate(sessionId, { type: "quest", quest: await getQuest(sessionId) });
@@ -633,6 +652,15 @@ export async function createGameSession(campaignId?: string): Promise<{
   }
 }
 
+const eventsKey = (sessionId: string) => `game:${sessionId}:events`;
+
+// The stream entry for an event; throws if the event doesn't fit the schema
+const eventFields = (playerId: string, eventData: EventData) => ({
+  playerId,
+  event: JSON.stringify(eventSchema.parse(eventData)),
+  timestamp: String(Date.now()),
+});
+
 export async function logEvent(
   sessionId: string,
   playerId: string,
@@ -640,17 +668,13 @@ export async function logEvent(
 ): Promise<void> {
   try {
     const validatedEvent = eventSchema.parse(eventData);
-    const key = `game:${sessionId}:events`;
+    const key = eventsKey(sessionId);
 
     await retryOperation(
       () =>
         getClient()
           .multi()
-          .xAdd(key, "*", {
-            playerId,
-            event: JSON.stringify(validatedEvent),
-            timestamp: String(Date.now()),
-          })
+          .xAdd(key, "*", eventFields(playerId, validatedEvent))
           .expire(key, SESSION_TTL_SECONDS)
           .exec(),
       "Log event"
@@ -777,7 +801,9 @@ function summarizeInBackground(sessionId: string): void {
 // the story, and the server applies the (clamped) changes. Returns the narrative.
 export async function resolveRound(
   sessionId: string,
-  actions: { playerId: string; text: string }[]
+  actions: { playerId: string; text: string }[],
+  // True while a departure's own defeat check is pending, so the round doesn't decide the loss for it
+  opts?: { deferLoss?: () => boolean }
 ): Promise<string> {
   // Actions were validated when sent; the quest or a character may have changed since
   if ((await getQuest(sessionId))?.status !== "active") return "";
@@ -793,6 +819,8 @@ export async function resolveRound(
   const labelOf = (id: string) => `P${partyIds.indexOf(id) + 1}`;
   const idOf = new Map(partyIds.map((id) => [labelOf(id), id]));
   const actingLabels = acting.map((a) => labelOf(a.playerId));
+  // Set once the round is saved; after that a failure must not tell players to replay it
+  let saved: string | null = null;
 
   try {
     const quest = await retryOperation(() => getQuest(sessionId), "Get quest");
@@ -983,7 +1011,8 @@ ${/* Last, right after the actions: the model followed a shield in an action ove
             { role: "system", content: instructions },
             { role: "user", content: prompt },
           ],
-          max_tokens: 700,
+          // Each affected member adds a change object, and a cut-off fails the round
+          max_tokens: 700 + 40 * partyIds.length,
           temperature: 0.8,
           stream: true,
           response_format: { type: "json_schema", json_schema: turnSchema(partyIds.map(labelOf), scene.enemies.map((e) => e.id)) },
@@ -1009,6 +1038,12 @@ ${/* Last, right after the actions: the model followed a shield in an action ove
     await sending; // keeps a chunk from landing after the final narrative
 
     const turn = parseRound(content);
+    if (!turn.complete) {
+      // Nothing is saved, so players can send the same actions again
+      const message = "The DM lost the thread there. Try that again.";
+      await publishUpdate(sessionId, { type: "narrative", narrative: message, error: true });
+      return message;
+    }
     const narrative =
       // The model sometimes copies the "DM:" label used in the history lines
       turn.narrative.trim().replace(/^DM:\s*/i, "") || "The world is silent.";
@@ -1026,35 +1061,22 @@ ${/* Last, right after the actions: the model followed a shield in an action ove
     scene = addEnemies(removeEnemies(scene, turn.enemiesGone), turn.newEnemies);
 
     let questNow: Quest = quest;
+    let partyNow: Record<string, Character> = { ...characters, ...updated };
     let summaryDue = false;
     let won = false;
+    let endText: { status: "won" | "lost"; text: string } | null = null;
     const levelUps: { playerId: string; name: string; level: number }[] = [];
-    // Store the DM's reply and the new character states so later turns and late
-    // joiners see them (skip if the session was deleted while the AI was answering)
+    // Store the round (history, counters, characters, scene) in one step so a failure can't leave
+    // part of it saved. Skipped if the session was deleted while the AI was answering.
     if (await sessionExists(sessionId)) {
-      // The round goes into history only now that it is played: a failed narrate call left the
-      // log saying an enemy was DEFEATED while the saved scene still had it alive
-      for (const a of acting) {
-        await logEvent(sessionId, a.playerId, { action: "command", target: a.text, name: characters[a.playerId].name });
-      }
-      if (rolls.length) await logEvent(sessionId, "DM", { action: "rolls", target: JSON.stringify(rolls) });
-      if (enemyAttacks.length) await logEvent(sessionId, "DM", { action: "enemy_attacks", target: JSON.stringify(enemyAttacks) });
-      await logEvent(sessionId, "DM", { action: "narrative", target: narrative });
-      questNow = { ...quest, rounds: await getClient().hIncrBy(`game:${sessionId}:state`, "rounds", 1) };
-      summaryDue = (await getClient().hIncrBy(`game:${sessionId}:state`, "rounds_since_summary", 1)) >= SUMMARY_EVERY;
+      // Only one resolver runs per session, so the round number is known up front
+      const roundNo = quest.rounds + 1;
       won = isQuestWon(
         turn.questComplete,
-        questNow.rounds,
+        roundNo,
         scene.enemies.length,
         acting.some((a) => rollOf.get(a.playerId)?.success ?? true)
       );
-      // End the quest before paying for it, so a failed write can't leave +200 XP on an open quest
-      if (won) {
-        won = await getClient()
-          .eval(END_QUEST, { keys: [`game:${sessionId}:state`], arguments: ["won"] })
-          .then((r) => Number(r) === 1)
-          .catch(() => false);
-      }
       // XP, from server results only. Each player rolls once a round, so a check pays at most once.
       const xp = new Map<string, number>();
       const give = (id: string, n: number) => xp.set(id, (xp.get(id) ?? 0) + n);
@@ -1069,53 +1091,53 @@ ${/* Last, right after the actions: the model followed a shield in an action ove
         updated[id] = next.character;
         if (next.levelsGained) levelUps.push({ playerId: id, name: next.character.name, level: next.character.level });
       }
-      // With their TTLs in the same step, so a delete racing this write can't leave a key that never expires
+      // Re-read so players who joined while the DM was answering stay in everyone's party list
+      partyNow = { ...(await getCharacters(sessionId, actorIds)), ...updated };
+      // The server decides the outcome; the model only says whether the goal was reached
+      const members = Object.values(partyNow);
+      const lost = !won && members.length > 0 && members.every(isDown) && !opts?.deferLoss?.();
+      endText = won ? { status: "won", text: `Quest complete: ${quest.goal}` } : lost ? { status: "lost", text: FALLEN } : null;
+      questNow = { ...quest, rounds: roundNo, ...(endText && { status: endText.status }) };
+
+      const key = eventsKey(sessionId);
+      const stateKey = `game:${sessionId}:state`;
       const multi = getClient().multi();
-      if (turn.suggestions.length) multi.hSet(`game:${sessionId}:state`, "suggestions", JSON.stringify(turn.suggestions));
+      // The two counters come first: their replies are read below
+      multi.hIncrBy(stateKey, "rounds", 1).hIncrBy(stateKey, "rounds_since_summary", 1);
+      const log = (playerId: string, data: EventData) => multi.xAdd(key, "*", eventFields(playerId, data));
+      for (const a of acting) log(a.playerId, { action: "command", target: a.text, name: characters[a.playerId].name });
+      if (rolls.length) log("DM", { action: "rolls", target: JSON.stringify(rolls) });
+      if (enemyAttacks.length) log("DM", { action: "enemy_attacks", target: JSON.stringify(enemyAttacks) });
+      log("DM", { action: "narrative", target: narrative });
+      for (const { name, level } of levelUps) log("System", { action: "system", target: `${name} reached level ${level}!` });
+      if (endText) log("System", { action: "system", target: endText.text });
+      multi.expire(key, SESSION_TTL_SECONDS);
+      if (endText) multi.hSet(stateKey, "quest_status", endText.status);
+      if (turn.suggestions.length) multi.hSet(stateKey, "suggestions", JSON.stringify(turn.suggestions));
       for (const [id, c] of Object.entries(updated)) multi.hSet(charactersKey(sessionId), id, JSON.stringify(c));
+      // With their TTLs in the same step, so a delete racing this write can't leave a key that never expires
       if (Object.keys(updated).length) multi.expire(charactersKey(sessionId), SESSION_TTL_SECONDS);
-      await multi.set(sceneKey(sessionId), JSON.stringify(scene)).expire(sceneKey(sessionId), SESSION_TTL_SECONDS).exec();
+      multi.set(sceneKey(sessionId), JSON.stringify(scene)).expire(sceneKey(sessionId), SESSION_TTL_SECONDS);
+      const replies = await multi.exec();
+      saved = narrative;
+      summaryDue = Number(replies[1]) >= SUMMARY_EVERY;
     }
-    // Re-read so players who joined while the DM was answering stay in everyone's party list
-    // The round is saved by now, so a failed read falls back to the earlier party rather than
-    // telling players to retry (which would apply the changes twice)
-    const current = await getCharacters(sessionId, actorIds).catch(() => characters);
-    const partyNow = { ...current, ...updated };
-    // The server decides the outcome; the model only says whether the goal was reached
-    const members = Object.values(partyNow);
-    const lost = !won && members.length > 0 && members.every(isDown);
-    const endText = won
-      ? { status: "won" as const, text: `Quest complete: ${quest.goal}` }
-      : lost
-      ? { status: "lost" as const, text: FALLEN }
-      : null;
-    // A win was already written above; the round is saved by now, so a failure here must not make players retry it
-    const ended =
-      !!endText &&
-      (won ||
-        (await getClient()
-          .eval(END_QUEST, { keys: [`game:${sessionId}:state`], arguments: ["lost"] })
-          .then((r) => Number(r) === 1)
-          .catch(() => false)));
-    if (ended) questNow = { ...questNow, status: endText.status };
+    if (summaryDue) summarizeInBackground(sessionId);
     await retryOperation(
       () => publishUpdate(sessionId, { type: "narrative", narrative, characters: partyNow, rolls, enemyAttacks, levelUps, quest: questNow, scene, ...(turn.suggestions.length && { suggestions: turn.suggestions }) }),
       "Publish narrative"
     );
-    for (const { name, level } of levelUps) {
-      const text = `${name} reached level ${level}!`;
-      await logEvent(sessionId, "System", { action: "system", target: text });
-      await publishUpdate(sessionId, { type: "system", text });
-    }
-    if (ended) {
-      await logEvent(sessionId, "System", { action: "system", target: endText.text });
-      await publishUpdate(sessionId, { type: "system", text: endText.text });
-    }
+    for (const { name, level } of levelUps) await publishUpdate(sessionId, { type: "system", text: `${name} reached level ${level}!` });
+    if (endText) await publishUpdate(sessionId, { type: "system", text: endText.text });
 
-    if (summaryDue) summarizeInBackground(sessionId);
     console.log(`✅ Generated AI response for session ${sessionId}`);
     return narrative;
   } catch (error) {
+    if (saved !== null) {
+      // The round is saved: telling players to retry would play it twice
+      console.error("❌ Round saved but not fully delivered:", error);
+      return saved;
+    }
     console.error("❌ Failed to get AI response:", error);
 
     // Provide more specific error messages

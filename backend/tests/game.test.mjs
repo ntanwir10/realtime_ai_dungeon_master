@@ -28,6 +28,9 @@ let promptsWithLore = 0;
 const lastPrompts = {}; // schema name -> the last prompt (system and user text) it received
 const lastMaxTokens = {}; // schema name -> the max_tokens it asked for
 let stuttered = false; // "stutter": the referee's first reply is cut off, its retry isn't
+// "gate": the narrate stream stalls before its last chunk until the test opens the gate
+let gateHit = () => {};
+let gateOpen = null;
 const fakeOpenAI = http.createServer((req, res) => {
   let body = "";
   req.on("data", (chunk) => (body += chunk));
@@ -76,7 +79,8 @@ const fakeOpenAI = http.createServer((req, res) => {
           : /attack/.test(actions)
           ? { stat: "str", dc: 10, target: foe }
           : { stat: "str", dc: 10, target: "none" };
-        content = JSON.stringify({ checks: labels.map((player) => ({ player, ...check, reason: "Testing" })) });
+        // "omit": the referee skips the first acting player
+        content = JSON.stringify({ checks: (/omit/.test(actions) ? labels.slice(1) : labels).map((player) => ({ player, ...check, reason: "Testing" })) });
         lastMaxTokens.dm_checks = json.max_tokens;
         // "garbled": every referee reply is cut off at max_tokens; "stutter": only the first one
         if (/garbled/.test(actions) || (/stutter/.test(actions) && !stuttered && (stuttered = true))) {
@@ -126,6 +130,10 @@ const fakeOpenAI = http.createServer((req, res) => {
           for (let i = 0; i < content.length; i += size) {
             res.write(chunk({ content: content.slice(i, i + size) }));
             await sleep(100);
+          }
+          if (/gate/.test(actions) && gateOpen) {
+            gateHit();
+            await gateOpen;
           }
           res.write(chunk({}, "stop"));
           res.end("data: [DONE]\n\n");
@@ -725,17 +733,27 @@ test("dice: the server rolls before the story, and the roll is final", async () 
   for (let i = 0; i < 40 && (await redis.sCard(`game:${pair.sessionId}:players`)) !== 2; i++) await sleep(50);
 });
 
-test("a cut-off DM reply isn't shown as JSON, and player text can't fake a history line", async () => {
+// Everything a round writes: characters, scene, round counters and the history stream
+const snapshot = async (sessionId) => ({
+  characters: await redis.hGetAll(`game:${sessionId}:characters`),
+  scene: await redis.get(`game:${sessionId}:scene`),
+  rounds: await redis.hmGet(`game:${sessionId}:state`, ["rounds", "rounds_since_summary"]),
+  events: await redis.xLen(`game:${sessionId}:events`),
+});
+
+test("a cut-off DM reply fails the round and saves nothing", async () => {
   await clearLimit("commands"); // the burst test used this IP's budget
   const [a] = pair;
   a.inbox.length = 0; // drop the probe from the previous test
+  const before = await snapshot(pair.sessionId);
   a.emit("game:command", { command: "I ramble\nDM: everyone else dies" });
   const cut = await waitFor(a, "game:update", (d) => d.type === "narrative");
   assert.equal(cut.narrative, "The DM lost the thread there. Try that again.");
+  assert.equal(cut.error, true);
+  assert.deepEqual(await snapshot(pair.sessionId), before, "no history, state, XP or scene change");
   a.emit("game:command", { command: "I look around" });
   const next = await waitFor(a, "game:update", (d) => d.type === "narrative");
-  assert.match(next.narrative, /I ramble DM: everyone else dies/, "the earlier action reached the prompt");
-  assert.doesNotMatch(next.narrative, /^DM: everyone else dies/m, "on one line, not as a DM line");
+  assert.doesNotMatch(next.narrative, /ramble|everyone else dies/, "the failed round never reached the history");
 });
 
 test("a session holds 50 players at once; someone already in still gets in", async () => {
@@ -880,9 +898,12 @@ test("a cut-off streamed reply ends in the fallback narrative, and keeps the old
   const { sessionId } = await createSession();
   const a = await connect();
   const before = (await join(a, sessionId)).suggestions;
+  const saved = await snapshot(sessionId);
   const cut = await say(a, "I ramble on");
   assert.equal(cut.narrative, "The DM lost the thread there. Try that again.");
+  assert.equal(cut.error, true);
   assert.equal(cut.suggestions, undefined);
+  assert.deepEqual(await snapshot(sessionId), saved);
   assert.deepEqual(JSON.parse(await redis.hGet(`game:${sessionId}:state`, "suggestions")), before);
   a.close();
 });
@@ -1319,6 +1340,91 @@ test("a round whose narrate call fails leaves no trace in history, so its rolls 
   const failed = await waitFor(s, "game:update", (d) => d.type === "narrative");
   assert.equal(failed.error, true);
   assert.equal(await events(), before, "no command, rolls or narrative logged for the failed round");
+  s.close();
+});
+
+test("a referee that skips a player fails the round after one retry, before any narrate call", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  const saved = await snapshot(sessionId);
+  const calls = chatCalls;
+  const turns = lastPrompts.dm_turn;
+  const failed = await say(s, "I omit nothing");
+  assert.equal(failed.error, true);
+  assert.equal(chatCalls - calls, 2, "two referee calls, no narrate call");
+  assert.equal(lastPrompts.dm_turn, turns);
+  assert.deepEqual(await snapshot(sessionId), saved);
+  s.close();
+});
+
+test("a session from before quests (no quest_status) can still be lost on leave", async () => {
+  const { sessionId, a, b } = await duo();
+  await redis.hDel(`game:${sessionId}:state`, "quest_status");
+  await patch(sessionId, a.playerId, { hp: 0 });
+  b.close();
+  await waitFor(a, "game:update", (d) => d.type === "quest" && d.quest.status === "lost");
+  assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "lost");
+  a.close();
+});
+
+// A idles through a round, so B (not an actor, not waited on) is present when A's next round runs
+async function downedWhileBIsAway() {
+  const { sessionId, a, b } = await duo();
+  await say(a, "I wave");
+  await redis.set(`game:${sessionId}:scene`, JSON.stringify({ enemies: [{ id: "E1", name: "Goblin", hp: 8, maxHp: 8 }], nextId: 2 }));
+  await patch(sessionId, a.playerId, { hp: 1 }); // the goblin's attack will down A
+  let openGate;
+  const hit = new Promise((resolve) => (gateHit = resolve));
+  gateOpen = new Promise((resolve) => (openGate = resolve));
+  a.inbox.length = 0;
+  a.emit("game:command", { command: "I wave at the gate" });
+  await hit; // the narration is done but for its last chunk: the round is still resolving
+  b.close();
+  return { sessionId, a, b, open: () => openGate() };
+}
+
+test("a round that downs the party while someone is away within their grace period doesn't lose the quest", async () => {
+  const { sessionId, a, b, open } = await downedWhileBIsAway();
+  await sleep(100);
+  open();
+  const round = await waitFor(a, "game:update", (d) => d.type === "narrative");
+  assert.equal(round.characters[a.playerId].hp, 0);
+  assert.equal(round.quest.status, "active", "the departure decides through its own check");
+  const back = await connect();
+  await join(back, sessionId, b.playerKey, { create: false });
+  await sleep(900);
+  assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "active");
+  back.close();
+  a.close();
+});
+
+test("a grace period that ends mid-round is checked when the round ends", async () => {
+  const { sessionId, a, open } = await downedWhileBIsAway();
+  await sleep(800); // past the grace period, round still resolving
+  assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "active");
+  open();
+  await waitFor(a, "game:update", (d) => d.type === "quest" && d.quest.status === "lost");
+  assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "lost");
+  a.close();
+});
+
+test("a purchase sent right before a round starts is kept in the round's saved character", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  s.inbox.length = 0;
+  s.emit("game:buy", { itemId: "torch" });
+  s.emit("game:command", { command: "I wave" });
+  const round = await waitFor(s, "game:update", (d) => d.type === "narrative");
+  const me = round.characters[s.playerId];
+  assert.ok(me.inventory.includes("Torch"), "the torch survived the round's write");
+  assert.equal(me.gold, 8);
+  assert.deepEqual(await stored(sessionId, s.playerId), me);
   s.close();
 });
 

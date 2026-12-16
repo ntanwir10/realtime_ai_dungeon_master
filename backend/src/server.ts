@@ -40,7 +40,7 @@ import {
   cleanupAllSubscribers,
 } from "./gameService.js";
 import { CAMPAIGNS, CLASSES, POTION, SHOP_LIST, buyItem, campaignById, drinkPotion, isDown, type Character, type ItemResult } from "./rules.js";
-import { submitAction, markActive, onPresenceChange, clearRound, getRoundStatus, isResolving } from "./rounds.js";
+import { submitAction, markActive, onPresenceChange, clearRound, getRoundStatus, withItemLock } from "./rounds.js";
 import { initializeDefaultLore } from "./loreService.js";
 import {
   connection as redisConnection,
@@ -132,11 +132,18 @@ async function itemAction(socket: Socket, shop: boolean, run: (character: Charac
     if (!(await allowAction(socketIp(socket)))) {
       return fail("You're doing that too quickly. Please wait a moment.", "RATE_LIMITED");
     }
-    const result = await changeCharacter(sessionId, playerId, { shop, resolving: () => isResolving(sessionId) }, run);
+    const locked = withItemLock(sessionId, () => changeCharacter(sessionId, playerId, { shop }, run));
+    if (!locked) return fail("Wait until the DM finishes this round.", "ROUND_RESOLVING");
+    const result = await locked;
     if (!result.ok) return fail(result.error, result.code);
-    await logEvent(sessionId, "System", { action: "system", target: result.text });
-    await publishUpdate(sessionId, { type: "party", characters: await getCharacters(sessionId, [playerId]) });
-    await publishUpdate(sessionId, { type: "system", text: result.text });
+    // The write is committed: a failure from here on must not report the item action as failed (a retry would buy twice)
+    try {
+      await logEvent(sessionId, "System", { action: "system", target: result.text });
+      await publishUpdate(sessionId, { type: "party", characters: await getCharacters(sessionId, [playerId]) });
+      await publishUpdate(sessionId, { type: "system", text: result.text });
+    } catch (error) {
+      console.error("❌ Item action saved but not announced:", error);
+    }
   } catch (error) {
     console.error("❌ Error in shop action:", error);
     fail("That didn't work. Please try again.", "ITEM_FAILED");
