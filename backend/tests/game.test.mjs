@@ -111,6 +111,8 @@ const fakeOpenAI = http.createServer((req, res) => {
         if (/hurt my friend/.test(actions)) changes.push(change(labels[1], { hp_change: -3 }));
         content = /does: "[^"]*ramble/.test(actions)
           ? '{"narrative": "And so the tale goes on and on'
+          : /does: "[^"]*mute/.test(actions)
+          ? JSON.stringify({ changes: [], quest_complete: false }) // whole JSON, but no narrative
           : JSON.stringify({
               narrative,
               changes,
@@ -905,6 +907,11 @@ test("a cut-off streamed reply ends in the fallback narrative, and keeps the old
   assert.equal(cut.suggestions, undefined);
   assert.deepEqual(await snapshot(sessionId), saved);
   assert.deepEqual(JSON.parse(await redis.hGet(`game:${sessionId}:state`, "suggestions")), before);
+  // Whole JSON without a narrative: also incomplete, never shown as raw JSON
+  const mute = await say(a, "I mute the bell");
+  assert.equal(mute.narrative, "The DM lost the thread there. Try that again.");
+  assert.equal(mute.error, true);
+  assert.deepEqual(await snapshot(sessionId), saved);
   a.close();
 });
 

@@ -449,10 +449,11 @@ function parseRound(content: string): {
 } {
   try {
     const t = JSON.parse(content);
-    if (!t || typeof t !== "object") throw new Error("not an object");
+    // Without a narrative string there is nothing to tell (and the raw JSON must not be shown)
+    if (!t || typeof t !== "object" || typeof t.narrative !== "string") throw new Error("no narrative");
     const strings = (v: unknown) => (Array.isArray(v) ? v.filter((i): i is string => typeof i === "string").slice(0, 10) : []);
     return {
-      narrative: typeof t.narrative === "string" ? t.narrative : content,
+      narrative: t.narrative,
       changes: (Array.isArray(t.changes) ? t.changes : []).flatMap((c: any) =>
         c && typeof c.player === "string"
           ? [{
