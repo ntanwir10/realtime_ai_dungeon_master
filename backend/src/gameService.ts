@@ -1115,6 +1115,8 @@ ${/* Last, right after the actions: the model followed a shield in an action ove
       multi.expire(key, SESSION_TTL_SECONDS);
       if (endText) multi.hSet(stateKey, "quest_status", endText.status);
       if (turn.suggestions.length) multi.hSet(stateKey, "suggestions", JSON.stringify(turn.suggestions));
+      // The counters above recreate the hash if a delete just raced the round: it must still expire
+      multi.expire(stateKey, SESSION_TTL_SECONDS);
       for (const [id, c] of Object.entries(updated)) multi.hSet(charactersKey(sessionId), id, JSON.stringify(c));
       // With their TTLs in the same step, so a delete racing this write can't leave a key that never expires
       if (Object.keys(updated).length) multi.expire(charactersKey(sessionId), SESSION_TTL_SECONDS);
