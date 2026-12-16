@@ -84,6 +84,11 @@ const fakeOpenAI = http.createServer((req, res) => {
           finish = "length";
         }
       } else if (schemaName === "dm_turn") {
+        // "explode": the narrate call fails after the dice were rolled
+        if (/explode/.test(actions)) {
+          res.statusCode = 500;
+          return res.end(JSON.stringify({ error: { message: "boom" } }));
+        }
         const labels = props.changes.items.properties.player.enum;
         const narrative = content;
         // An action that mentions rambling gets a reply cut off mid-JSON, as at max_tokens
@@ -212,6 +217,7 @@ before(async () => {
       ROUND_WINDOW_MS: "1500",
       SESSION_CREATE_LIMIT: "1000",
       SUMMARY_EVERY: "2",
+      DEFEAT_GRACE_MS: "500",
     },
   });
   server.stdout.on("data", (d) => (backendOutput += d));
@@ -1280,16 +1286,40 @@ test("the referee's budget grows with the actors, and a cut-off reply is asked a
   b.close();
 });
 
-test("when the last standing player leaves, a party that is all down loses the quest", async () => {
+test("when the last standing player leaves, a party that is all down loses the quest, unless they come back in time", async () => {
   const { sessionId, a, b } = await duo();
   await patch(sessionId, a.playerId, { hp: 0 });
-  a.inbox.length = 0;
+  // A refresh: B leaves and is back within the grace period, so nothing is lost
   b.close();
+  await sleep(100);
+  const back = await connect();
+  await join(back, sessionId, b.playerKey, { create: false });
+  await sleep(800);
+  assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "active", "a quick return keeps the quest");
+
+  a.inbox.length = 0;
+  back.close();
   const update = await waitFor(a, "game:update", (d) => d.type === "quest");
   assert.equal(update.quest.status, "lost");
   await waitFor(a, "game:update", (d) => d.type === "system" && d.text === "The party has fallen. The quest is lost.");
   assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "lost");
   a.close();
+});
+
+test("a round whose narrate call fails leaves no trace in history, so its rolls can't contradict the saved scene", async () => {
+  await clearLimit("commands");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  const events = async () => (await redis.xRange(`game:${sessionId}:events`, "-", "+")).length;
+  const before = await events();
+  s.inbox.length = 0;
+  s.emit("game:command", { command: "I explode the door" });
+  await waitFor(s, "game:update", (d) => d.type === "rolls");
+  const failed = await waitFor(s, "game:update", (d) => d.type === "narrative");
+  assert.equal(failed.error, true);
+  assert.equal(await events(), before, "no command, rolls or narrative logged for the failed round");
+  s.close();
 });
 
 test("each IP is capped at 20 sockets", async () => {

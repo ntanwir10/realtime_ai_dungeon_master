@@ -18,10 +18,11 @@ interface ActionPanelProps {
   onCommand: (command: string) => void;
   onCreate: (name: string, cls: string) => void;
   onExit: () => void;
+  accepted?: number; // see CommandInput
 }
 
 // What you can do now: the end of the quest, the character form, or your action input
-function ActionPanel({ quest, myCharacter, myPlayerId, classes, round, suggestions, creating, createError, onCommand, onCreate, onExit }: ActionPanelProps) {
+function ActionPanel({ quest, myCharacter, myPlayerId, classes, round, suggestions, creating, createError, onCommand, onCreate, onExit, accepted }: ActionPanelProps) {
   const won = quest?.status === "won";
   if (quest && quest.status !== "active") {
     return (
@@ -77,6 +78,7 @@ function ActionPanel({ quest, myCharacter, myPlayerId, classes, round, suggestio
             <RoundStatus round={round} myPlayerId={myPlayerId} />
             <CommandInput
               onCommand={onCommand}
+              accepted={accepted}
               hint={
                 round?.resolving
                   ? "Your action joins the next round."

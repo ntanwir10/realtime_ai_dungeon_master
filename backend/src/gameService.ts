@@ -804,10 +804,6 @@ export async function resolveRound(
       "Get game history"
     );
 
-    for (const a of acting) {
-      const name = characters[a.playerId].name;
-      await logEvent(sessionId, a.playerId, { action: "command", target: a.text, name });
-    }
     await touchSession(sessionId);
     // Everyone in the session sees who acted before the DM answers
     for (const a of acting) {
@@ -916,12 +912,8 @@ For each acting player decide whether their action needs a d20 check. Use stat "
       hpAfter.push({ hp: hurt.hp, maxHp: hurt.maxHp });
       enemyAttacks.push({ enemyId: enemy.id, enemyName: enemy.name, targetId, targetName: target.name, ...result, downed: result.hit && isDown(hurt) });
     });
-    if (rolls.length || enemyAttacks.length) {
-      await publishUpdate(sessionId, { type: "rolls", rolls, enemyAttacks });
-      // Logged too, so late joiners see them
-      if (rolls.length) await logEvent(sessionId, "DM", { action: "rolls", target: JSON.stringify(rolls) });
-      if (enemyAttacks.length) await logEvent(sessionId, "DM", { action: "enemy_attacks", target: JSON.stringify(enemyAttacks) });
-    }
+    // Shown now; logged only once the round is saved (below)
+    if (rolls.length || enemyAttacks.length) await publishUpdate(sessionId, { type: "rolls", rolls, enemyAttacks });
 
     // The seeded lore is the Missing Merchant's world, so other campaigns get none
     const loreContext = quest.campaign === "missing-merchant"
@@ -1040,6 +1032,13 @@ ${/* Last, right after the actions: the model followed a shield in an action ove
     // Store the DM's reply and the new character states so later turns and late
     // joiners see them (skip if the session was deleted while the AI was answering)
     if (await sessionExists(sessionId)) {
+      // The round goes into history only now that it is played: a failed narrate call left the
+      // log saying an enemy was DEFEATED while the saved scene still had it alive
+      for (const a of acting) {
+        await logEvent(sessionId, a.playerId, { action: "command", target: a.text, name: characters[a.playerId].name });
+      }
+      if (rolls.length) await logEvent(sessionId, "DM", { action: "rolls", target: JSON.stringify(rolls) });
+      if (enemyAttacks.length) await logEvent(sessionId, "DM", { action: "enemy_attacks", target: JSON.stringify(enemyAttacks) });
       await logEvent(sessionId, "DM", { action: "narrative", target: narrative });
       questNow = { ...quest, rounds: await getClient().hIncrBy(`game:${sessionId}:state`, "rounds", 1) };
       summaryDue = (await getClient().hIncrBy(`game:${sessionId}:state`, "rounds_since_summary", 1)) >= SUMMARY_EVERY;
@@ -1049,6 +1048,13 @@ ${/* Last, right after the actions: the model followed a shield in an action ove
         scene.enemies.length,
         acting.some((a) => rollOf.get(a.playerId)?.success ?? true)
       );
+      // End the quest before paying for it, so a failed write can't leave +200 XP on an open quest
+      if (won) {
+        won = await getClient()
+          .eval(END_QUEST, { keys: [`game:${sessionId}:state`], arguments: ["won"] })
+          .then((r) => Number(r) === 1)
+          .catch(() => false);
+      }
       // XP, from server results only. Each player rolls once a round, so a check pays at most once.
       const xp = new Map<string, number>();
       const give = (id: string, n: number) => xp.set(id, (xp.get(id) ?? 0) + n);
@@ -1077,18 +1083,20 @@ ${/* Last, right after the actions: the model followed a shield in an action ove
     const partyNow = { ...current, ...updated };
     // The server decides the outcome; the model only says whether the goal was reached
     const members = Object.values(partyNow);
+    const lost = !won && members.length > 0 && members.every(isDown);
     const endText = won
       ? { status: "won" as const, text: `Quest complete: ${quest.goal}` }
-      : members.length && members.every(isDown)
+      : lost
       ? { status: "lost" as const, text: FALLEN }
       : null;
-    // The round is saved by now: a failure here must not make players retry it
+    // A win was already written above; the round is saved by now, so a failure here must not make players retry it
     const ended =
       !!endText &&
-      (await getClient()
-        .eval(END_QUEST, { keys: [`game:${sessionId}:state`], arguments: [endText.status] })
-        .then((r) => Number(r) === 1)
-        .catch(() => false));
+      (won ||
+        (await getClient()
+          .eval(END_QUEST, { keys: [`game:${sessionId}:state`], arguments: ["lost"] })
+          .then((r) => Number(r) === 1)
+          .catch(() => false)));
     if (ended) questNow = { ...questNow, status: endText.status };
     await retryOperation(
       () => publishUpdate(sessionId, { type: "narrative", narrative, characters: partyNow, rolls, enemyAttacks, levelUps, quest: questNow, scene, ...(turn.suggestions.length && { suggestions: turn.suggestions }) }),

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Send, Loader2 } from "lucide-react";
@@ -7,16 +7,23 @@ interface CommandInputProps {
   onCommand: (command: string) => void;
   disabled?: boolean;
   hint?: string; // replaces the default hint, e.g. what sending does during a round
+  accepted?: number; // bumps when the server takes your action; a refusal leaves your text in place
 }
 
-function CommandInput({ onCommand, disabled = false, hint }: CommandInputProps) {
+function CommandInput({ onCommand, disabled = false, hint, accepted = 0 }: CommandInputProps) {
   const [command, setCommand] = useState("");
+  const sent = useRef("");
+
+  // Clear only what was sent: a new draft typed meanwhile stays
+  useEffect(() => {
+    setCommand((current) => (current === sent.current ? "" : current));
+  }, [accepted]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (command.trim() && !disabled) {
+      sent.current = command;
       onCommand(command);
-      setCommand("");
     }
   };
 

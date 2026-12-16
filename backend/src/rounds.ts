@@ -88,10 +88,22 @@ export async function markActive(sessionId: string, playerId: string) {
   if (pending.has(sessionId)) await publishStatus(sessionId);
 }
 
+// A refresh or a dropped connection isn't a retreat: defeat on leave waits this long after the
+// last departure, and a player back by then (present again) keeps the quest alive (operator config)
+const DEFEAT_GRACE_MS = Number(process.env.DEFEAT_GRACE_MS) || 30000;
+const defeatChecks = new Map<string, NodeJS.Timeout>();
+
 // Someone leaving may have been the last player a round waited on, or the last one standing
-// (a round in progress checks defeat itself when it ends)
 export async function onPresenceChange(sessionId: string) {
-  if (!resolving.has(sessionId)) await loseIfPartyFallen(sessionId);
+  clearTimeout(defeatChecks.get(sessionId));
+  defeatChecks.set(
+    sessionId,
+    setTimeout(() => {
+      defeatChecks.delete(sessionId);
+      // A round in progress checks defeat itself when it ends
+      if (!resolving.has(sessionId)) loseIfPartyFallen(sessionId).catch(logged("defeat check"));
+    }, DEFEAT_GRACE_MS)
+  );
   await maybeResolve(sessionId);
 }
 
@@ -99,4 +111,6 @@ export function clearRound(sessionId: string) {
   clearTimeout(pending.get(sessionId)?.timer);
   pending.delete(sessionId);
   active.delete(sessionId);
+  clearTimeout(defeatChecks.get(sessionId));
+  defeatChecks.delete(sessionId);
 }

@@ -123,6 +123,7 @@ function GameView({ sessionId: requestedSession, campaign, onExit }: GameViewPro
   );
   const [isConnected, setIsConnected] = useState(false);
   const [round, setRound] = useState<RoundInfo | null>(null);
+  const [accepted, setAccepted] = useState(0); // see CommandInput
   const [error, setError] = useState<string>("");
   const [copied, setCopied] = useState(false);
   const [characters, setCharacters] = useState<Record<string, Character>>({});
@@ -248,6 +249,10 @@ function GameView({ sessionId: requestedSession, campaign, onExit }: GameViewPro
         timestamp: number;
         error?: boolean;
       } & Partial<RoundInfo>) => {
+        // Your action reached the server (declared in the round, or played): the input may clear
+        if ((data.type === "round" && data.actions?.some((a) => a.playerId === myPlayerId)) || (data.type === "command" && data.playerId === myPlayerId)) {
+          setAccepted((n) => n + 1);
+        }
         if (data.type === "round") {
           setRound({
             actions: data.actions ?? [],
@@ -572,6 +577,7 @@ function GameView({ sessionId: requestedSession, campaign, onExit }: GameViewPro
                 onCommand={handleCommand}
                 onCreate={handleCreate}
                 onExit={onExit}
+                accepted={accepted}
               />
             </FadeInContainer>
 
