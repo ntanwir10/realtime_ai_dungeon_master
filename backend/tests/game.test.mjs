@@ -1411,6 +1411,26 @@ test("a grace period that ends mid-round is checked when the round ends", async 
   a.close();
 });
 
+test("a new departure renews the grace period even after an earlier one came due mid-round", async () => {
+  const { sessionId, a, b, open } = await downedWhileBIsAway();
+  await sleep(800); // B's first grace period ends mid-round: its check is due when the round ends
+  const back = await connect();
+  await join(back, sessionId, b.playerKey, { create: false });
+  back.close(); // B leaves again: a fresh grace period starts
+  await sleep(100);
+  open();
+  const round = await waitFor(a, "game:update", (d) => d.type === "narrative");
+  assert.equal(round.quest.status, "active");
+  await sleep(50);
+  assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "active", "the stale check didn't run when the round ended");
+  const again = await connect();
+  await join(again, sessionId, b.playerKey, { create: false }); // back within the new grace period
+  await sleep(900);
+  assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "active");
+  again.close();
+  a.close();
+});
+
 test("a purchase sent right before a round starts is kept in the round's saved character", async () => {
   await clearLimit("commands");
   await clearLimit("actions");

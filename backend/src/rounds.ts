@@ -112,6 +112,7 @@ const defeatDue = new Set<string>();
 // Someone leaving may have been the last player a round waited on, or the last one standing
 export async function onPresenceChange(sessionId: string) {
   clearTimeout(defeatChecks.get(sessionId));
+  defeatDue.delete(sessionId); // a newer departure gets its own grace period: drop a check left due mid-round
   defeatChecks.set(
     sessionId,
     setTimeout(() => {
