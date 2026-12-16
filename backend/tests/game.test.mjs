@@ -26,6 +26,8 @@ let chatCalls = 0;
 let summaryCalls = 0;
 let promptsWithLore = 0;
 const lastPrompts = {}; // schema name -> the last prompt (system and user text) it received
+const lastMaxTokens = {}; // schema name -> the max_tokens it asked for
+let stuttered = false; // "stutter": the referee's first reply is cut off, its retry isn't
 const fakeOpenAI = http.createServer((req, res) => {
   let body = "";
   req.on("data", (chunk) => (body += chunk));
@@ -60,6 +62,7 @@ const fakeOpenAI = http.createServer((req, res) => {
       // Only the actions decide what the fake does (the rules text mentions "looking" and "impossible")
       const actions = prompt.split("Actions")[1] ?? "";
       let content = `The DM recalls: ${prompt.split("Story so far:")[1]?.split("\n\nActions this round")[0]?.trim() ?? ""}`;
+      let finish = "stop";
       if (schemaName === "dm_checks") {
         const labels = props.checks.items.properties.player.enum;
         // An attack targets the first living enemy offered by the schema
@@ -74,6 +77,12 @@ const fakeOpenAI = http.createServer((req, res) => {
           ? { stat: "str", dc: 10, target: foe }
           : { stat: "str", dc: 10, target: "none" };
         content = JSON.stringify({ checks: labels.map((player) => ({ player, ...check, reason: "Testing" })) });
+        lastMaxTokens.dm_checks = json.max_tokens;
+        // "garbled": every referee reply is cut off at max_tokens; "stutter": only the first one
+        if (/garbled/.test(actions) || (/stutter/.test(actions) && !stuttered && (stuttered = true))) {
+          content = content.slice(0, 20);
+          finish = "length";
+        }
       } else if (schemaName === "dm_turn") {
         const labels = props.changes.items.properties.player.enum;
         const narrative = content;
@@ -102,7 +111,7 @@ const fakeOpenAI = http.createServer((req, res) => {
               suggestions: /suggest-mess/.test(actions) ? ["  Look\n around  ", "x".repeat(100), "", "Fourth", "Fifth"] : ["Search the room", "Talk to the stranger", "Check the door"],
             });
       }
-      const reply = { id: "fake", object: "chat.completion", created: 0, model: "fake", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } };
+      const reply = { id: "fake", object: "chat.completion", created: 0, model: "fake", choices: [{ index: 0, finish_reason: finish, message: { role: "assistant", content } }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } };
       if (schemaName === "dm_turn" && json.stream) {
         // Server-sent events: the JSON arrives in 8 pieces, 100 ms apart, after 700 ms (1.5 s in all, as before)
         res.setHeader("Content-Type", "text/event-stream");
@@ -386,6 +395,7 @@ test("a summary is stored every SUMMARY_EVERY rounds, reaches the prompt and joi
   assert.equal(await redis.hGet(key, "rounds_since_summary"), "0");
   assert.match(lastPrompts.dm_summary, /The quest: The Missing Merchant/);
   assert.match(lastPrompts.dm_summary, /I knock on the door/);
+  assert.match(lastPrompts.dm_summary, /I look at the door/, "the block's first round reaches the summary too");
   const stored = await redis.hGet(key, "summary");
 
   const third = await say(s, "I look around");
@@ -399,6 +409,10 @@ test("a summary is stored every SUMMARY_EVERY rounds, reaches the prompt and joi
   await say(s, "I fail summary on purpose");
   for (let i = 0; i < 50 && summaryCalls === before; i++) await sleep(100);
   await sleep(300);
+  // Player lines only: the fake DM's narration echoes the whole story, old actions included
+  const playerLines = lastPrompts.dm_summary.split("Recent events:\n")[1].split("\n").filter((l) => !l.startsWith("DM:"));
+  assert.ok(playerLines.some((l) => /: I look around$/.test(l)), "events since the last summary are read");
+  assert.ok(!playerLines.some((l) => /: I knock on the door$/.test(l)), "already-summarized events aren't read again");
   assert.equal(await redis.hGet(key, "summary"), stored);
   assert.equal(await redis.hGet(key, "rounds_since_summary"), "2");
   const after = await say(s, "I look again");
@@ -1242,6 +1256,40 @@ test("lore only reaches the Missing Merchant's prompts", async () => {
     assert.equal(lastPrompts.dm_turn.includes("RELEVANT WORLD KNOWLEDGE"), expected, campaign);
     s.close();
   }
+});
+
+test("the referee's budget grows with the actors, and a cut-off reply is asked again or fails the round", async () => {
+  const { a, b } = await duo();
+  a.inbox.length = 0;
+  a.emit("game:command", { command: "I push the cart" });
+  b.emit("game:command", { command: "I push it too" });
+  await waitFor(a, "game:update", (d) => d.type === "narrative");
+  assert.equal(lastMaxTokens.dm_checks, 120 + 60 * 2, "two actors, two checks' worth of tokens");
+
+  // Cut off once: asked again, and the round is played with its roll
+  const before = chatCalls;
+  const retried = await say(a, "I stutter through the door");
+  assert.equal(retried.rolls.length, 1, "the retry's check is rolled");
+  assert.equal(chatCalls - before, 3, "two referee calls and one narrate call");
+
+  // Cut off every time: the round fails instead of playing every action without a roll
+  const failed = await say(a, "I try something garbled");
+  assert.equal(failed.error, true);
+  assert.doesNotMatch(lastPrompts.dm_turn, /garbled/, "no narrate call for a failed round");
+  a.close();
+  b.close();
+});
+
+test("when the last standing player leaves, a party that is all down loses the quest", async () => {
+  const { sessionId, a, b } = await duo();
+  await patch(sessionId, a.playerId, { hp: 0 });
+  a.inbox.length = 0;
+  b.close();
+  const update = await waitFor(a, "game:update", (d) => d.type === "quest");
+  assert.equal(update.quest.status, "lost");
+  await waitFor(a, "game:update", (d) => d.type === "system" && d.text === "The party has fallen. The quest is lost.");
+  assert.equal(await redis.hGet(`game:${sessionId}:state`, "quest_status"), "lost");
+  a.close();
 });
 
 test("each IP is capped at 20 sockets", async () => {

@@ -1,4 +1,4 @@
-import { getCharacters, publishUpdate, resolveRound } from "./gameService.js";
+import { getCharacters, loseIfPartyFallen, publishUpdate, resolveRound } from "./gameService.js";
 import { isDown } from "./rules.js";
 
 // How long a round waits for players who haven't acted yet (operator config)
@@ -88,8 +88,12 @@ export async function markActive(sessionId: string, playerId: string) {
   if (pending.has(sessionId)) await publishStatus(sessionId);
 }
 
-// Someone leaving may have been the last player a round waited on
-export const onPresenceChange = (sessionId: string) => maybeResolve(sessionId);
+// Someone leaving may have been the last player a round waited on, or the last one standing
+// (a round in progress checks defeat itself when it ends)
+export async function onPresenceChange(sessionId: string) {
+  if (!resolving.has(sessionId)) await loseIfPartyFallen(sessionId);
+  await maybeResolve(sessionId);
+}
 
 export function clearRound(sessionId: string) {
   clearTimeout(pending.get(sessionId)?.timer);

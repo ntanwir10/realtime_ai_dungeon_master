@@ -263,6 +263,8 @@ function GameView({ sessionId: requestedSession, campaign, onExit }: GameViewPro
           append(
             toEntry(data.playerId || "", "command", data.command, data.timestamp, data.name)
           );
+        } else if (data.type === "quest" && data.quest) {
+          setQuest(data.quest); // the quest ended outside a round (the last standing player left)
         } else if (data.type === "party" && data.characters) {
           // A purchase or a potion shows up here as a change to your own character
           const mine = data.characters[myPlayerId];
@@ -318,10 +320,11 @@ function GameView({ sessionId: requestedSession, campaign, onExit }: GameViewPro
       "game:error",
       (data: { message: string; code?: string; timestamp: number }) => {
         console.error("❌ Game error:", data.message);
+        // Any failure ends a pending create (a rate limit or server error would leave the form disabled)
+        setCreating(false);
         // The character form shows its own errors; a page banner would outlive the fix
         if (data.code && CREATE_ERROR_CODES.includes(data.code)) {
           setCreateError(data.message);
-          setCreating(false);
           return;
         }
         setError(data.message);
