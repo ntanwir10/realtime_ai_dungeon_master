@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { ThemeToggle } from "./theme-toggle";
 import { useToast } from "./useToast";
+import type { CampaignInfo, QuestStatus } from "../types/game";
 import { getLastSession, getOwnerTokens, setOwnerToken } from "../lib/utils";
 import {
   Sparkles,
@@ -21,7 +22,7 @@ import {
 
 interface LandingPageProps {
   onJoinSession: (sessionId: string) => void;
-  onCreateSession: () => void;
+  onCreateSession: (campaign?: string) => void;
 }
 
 function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
@@ -31,8 +32,14 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
       playerCount: number;
       createdAt: number;
       lastActivity: number;
+      campaignTitle?: string;
+      questStatus?: QuestStatus;
     }>
   >([]);
+  const [campaigns, setCampaigns] = useState<CampaignInfo[]>([]);
+  const [picked, setPicked] = useState<string | undefined>();
+  // The first campaign until the player picks another (the server also defaults to it)
+  const campaign = picked ?? campaigns[0]?.id;
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const { showSuccess, showError } = useToast();
@@ -162,6 +169,15 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
     fetchSessions();
   }, [fetchSessions]);
 
+  // Without the list the picker is hidden and the server picks the first campaign
+  useEffect(() => {
+    const apiUrl = import.meta.env.VITE_API_URL || "";
+    fetch(`${apiUrl}/api/campaigns`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((data) => setCampaigns(Array.isArray(data.campaigns) ? data.campaigns : []))
+      .catch((error) => console.error("❌ Error fetching campaigns:", error));
+  }, []);
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-background to-muted/20">
       {/* Header */}
@@ -188,7 +204,7 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
           <div className="flex flex-col sm:flex-row gap-4 justify-center">
             <Button
               size="lg"
-              onClick={onCreateSession}
+              onClick={() => onCreateSession(campaign)}
               className="text-lg px-8"
             >
               Start New Adventure
@@ -227,10 +243,34 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                 <p className="text-muted-foreground mb-4">
                   Create a new game session and invite friends to join
                 </p>
+                {campaigns.length > 0 && (
+                  <fieldset className="mb-4 space-y-2">
+                    <legend className="mb-2 text-sm font-medium">Choose a campaign</legend>
+                    {campaigns.map((c) => (
+                      <label
+                        key={c.id}
+                        className={`block cursor-pointer rounded-lg border p-3 transition-colors focus-within:ring-2 focus-within:ring-ring ${
+                          campaign === c.id ? "border-primary bg-primary/5" : "hover:bg-muted/50"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="campaign"
+                          value={c.id}
+                          checked={campaign === c.id}
+                          onChange={() => setPicked(c.id)}
+                          className="sr-only"
+                        />
+                        <span className="block font-medium">{c.title}</span>
+                        <span className="block text-sm text-muted-foreground">{c.goal}</span>
+                      </label>
+                    ))}
+                  </fieldset>
+                )}
                 <Button
                   onClick={() => {
                     showSuccess("Creating new session...");
-                    onCreateSession();
+                    onCreateSession(campaign);
                   }}
                   className="w-full"
                 >
@@ -312,7 +352,23 @@ function LandingPage({ onJoinSession, onCreateSession }: LandingPageProps) {
                               {session.sessionId}
                             </span>
                           </div>
+                          {session.campaignTitle && (
+                            <span className="text-sm font-medium">{session.campaignTitle}</span>
+                          )}
                           <div className="flex items-center space-x-2">
+                            {session.questStatus && (
+                              <Badge
+                                variant={
+                                  session.questStatus === "lost"
+                                    ? "destructive"
+                                    : session.questStatus === "won"
+                                    ? "default"
+                                    : "outline"
+                                }
+                              >
+                                {session.questStatus === "won" ? "Won" : session.questStatus === "lost" ? "Lost" : "Active"}
+                              </Badge>
+                            )}
                             <Badge variant="secondary">
                               {session.playerCount} player
                               {session.playerCount !== 1 ? "s" : ""}

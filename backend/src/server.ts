@@ -10,17 +10,25 @@ import {
   loreLimiter,
   allowCommand,
   allowJoin,
+  allowAction,
   COMMANDS_PER_MINUTE,
 } from "./utils/rateLimiter.js";
 import { errorHandler, asyncHandler } from "./utils/errorHandler.js";
 import {
   createGameSession,
-  getAIResponse,
   sessionExists,
   isSessionOwner,
   safeEqual,
   getSessionHistory,
   getCharacters,
+  getCharacter,
+  getQuest,
+  getScene,
+  getSuggestions,
+  createCharacter,
+  changeCharacter,
+  logEvent,
+  publishUpdate,
   resetSessionsOnStartup,
   setupSessionSubscriber,
   getActiveSessions,
@@ -31,6 +39,8 @@ import {
   deleteSession,
   cleanupAllSubscribers,
 } from "./gameService.js";
+import { CAMPAIGNS, CLASSES, POTION, SHOP_LIST, buyItem, campaignById, drinkPotion, isDown, type Character, type ItemResult } from "./rules.js";
+import { submitAction, markActive, onPresenceChange, clearRound, getRoundStatus, isResolving } from "./rounds.js";
 import { initializeDefaultLore } from "./loreService.js";
 import {
   connection as redisConnection,
@@ -91,7 +101,6 @@ const socketIp = (socket: Socket): string => {
 
 // Per-instance state: sockets and their rooms live on this process anyway
 const connectionsPerIp = new Map<string, number>();
-const busySessions = new Set<string>(); // sessions with an AI call in flight
 
 // Public player id derived from a secret key the browser keeps: it survives refreshes and
 // reconnects, and seeing someone's (public) id doesn't let you act as them.
@@ -109,7 +118,29 @@ async function leaveUnlessStillHere(sessionId: string, playerId: string) {
   );
   if (stillHere) return;
   await leaveSession(sessionId, playerId);
-  io.to(sessionId).emit("game:player_left", { playerId, sessionId, timestamp: Date.now() });
+  onPresenceChange(sessionId).catch((error) => console.error("❌ Round update failed:", error));
+  const name = (await getCharacter(sessionId, playerId).catch(() => null))?.name;
+  io.to(sessionId).emit("game:player_left", { playerId, name, sessionId, timestamp: Date.now() });
+}
+
+// Buying and drinking share their gates (see changeCharacter) and what follows a success
+async function itemAction(socket: Socket, shop: boolean, run: (character: Character) => ItemResult) {
+  const fail = (message: string, code: string) => socket.emit("game:error", { message, code, timestamp: Date.now() });
+  try {
+    const { sessionId, playerId } = socket.data;
+    if (!sessionId) return fail("Not joined to any session", "NOT_JOINED");
+    if (!(await allowAction(socketIp(socket)))) {
+      return fail("You're doing that too quickly. Please wait a moment.", "RATE_LIMITED");
+    }
+    const result = await changeCharacter(sessionId, playerId, { shop, resolving: () => isResolving(sessionId) }, run);
+    if (!result.ok) return fail(result.error, result.code);
+    await logEvent(sessionId, "System", { action: "system", target: result.text });
+    await publishUpdate(sessionId, { type: "party", characters: await getCharacters(sessionId, [playerId]) });
+    await publishUpdate(sessionId, { type: "system", text: result.text });
+  } catch (error) {
+    console.error("❌ Error in shop action:", error);
+    fail("That didn't work. Please try again.", "ITEM_FAILED");
+  }
 }
 
 // CORS middleware
@@ -188,7 +219,14 @@ async function startServer() {
       sessionCreationLimiter,
       asyncHandler(async (req: Request, res: Response) => {
         console.log("🎮 Creating new game session...");
-        const { sessionId, ownerToken } = await createGameSession();
+        const campaign = req.body?.campaign;
+        if (campaign !== undefined && (typeof campaign !== "string" || !campaignById(campaign))) {
+          return res.status(400).json({
+            success: false,
+            message: `Unknown campaign. Pick one of: ${CAMPAIGNS.map((c) => c.id).join(", ")}`,
+          });
+        }
+        const { sessionId, ownerToken } = await createGameSession(campaign);
         console.log(`✅ Created new game session: ${sessionId}`);
         res.status(201).json({
           success: true,
@@ -198,6 +236,13 @@ async function startServer() {
         });
       })
     );
+
+    app.get("/api/campaigns", (req: Request, res: Response) => {
+      res.json({
+        success: true,
+        campaigns: CAMPAIGNS.map(({ id, title, goal }) => ({ id, title, goal })),
+      });
+    });
 
     // Get active sessions for multiplayer discovery
     app.get("/api/sessions", async (req: Request, res: Response) => {
@@ -269,6 +314,7 @@ async function startServer() {
           }
 
           const deleted = await deleteSession(sessionId);
+          clearRound(sessionId);
           if (!deleted) {
             return res.status(404).json({
               success: false,
@@ -512,11 +558,19 @@ async function startServer() {
             return;
           }
 
+          const characters = await getCharacters(data.sessionId);
           socket.emit("game:joined", {
             sessionId: data.sessionId,
             playerId,
             history: await getSessionHistory(data.sessionId),
-            characters: await getCharacters(data.sessionId),
+            quest: await getQuest(data.sessionId),
+            scene: await getScene(data.sessionId),
+            suggestions: await getSuggestions(data.sessionId),
+            round: await getRoundStatus(data.sessionId),
+            characters,
+            character: characters[playerId] ?? null,
+            classes: CLASSES,
+            shop: SHOP_LIST,
             timestamp: Date.now(),
           });
 
@@ -524,6 +578,7 @@ async function startServer() {
           if (previous !== data.sessionId) {
             socket.to(data.sessionId).emit("game:player_joined", {
               playerId,
+              name: characters[playerId]?.name,
               sessionId: data.sessionId,
               timestamp: Date.now(),
             });
@@ -536,6 +591,39 @@ async function startServer() {
           });
         }
       });
+
+      socket.on("game:create_character", async (data: { name?: unknown; cls?: unknown }) => {
+        const fail = (message: string, code: string) =>
+          socket.emit("game:error", { message, code, timestamp: Date.now() });
+        try {
+          const { sessionId, playerId } = socket.data;
+          if (!sessionId) return fail("Not joined to any session", "NOT_JOINED");
+          if (!(await allowAction(socketIp(socket)))) {
+            return fail("You're doing that too quickly. Please wait a moment.", "RATE_LIMITED");
+          }
+          const result = await createCharacter(sessionId, playerId, data?.name, data?.cls);
+          if (!result.ok) return fail(result.error, result.code);
+
+          const { character } = result;
+          await markActive(sessionId, playerId);
+          socket.emit("game:character_created", { character, timestamp: Date.now() });
+          const text = `${character.name} the ${CLASSES[character.cls].label} joins the party.`;
+          await logEvent(sessionId, "System", { action: "system", target: text });
+          await publishUpdate(sessionId, { type: "party", characters: await getCharacters(sessionId, [playerId]) });
+          await publishUpdate(sessionId, { type: "system", text });
+        } catch (error) {
+          console.error("❌ Error in game:create_character:", error);
+          fail("Failed to create character. Please try again.", "CREATE_FAILED");
+        }
+      });
+
+      socket.on("game:buy", (data: { itemId?: unknown }) => itemAction(socket, true, (c) => buyItem(c, data?.itemId)));
+      socket.on("game:use_item", (data: { item?: unknown }) =>
+        itemAction(socket, false, (c) =>
+          // Only the potion is usable this way
+          data?.item === POTION ? drinkPotion(c) : { ok: false, code: "ITEM_UNKNOWN", error: "You can't use that." }
+        )
+      );
 
       socket.on("game:command", async (data: { command: string }) => {
         try {
@@ -590,23 +678,23 @@ async function startServer() {
             return;
           }
 
-          // One AI call at a time per session keeps the story in order and caps spend
-          if (busySessions.has(sessionId)) {
+          // Only characters act; the creator is shown instead of the command box
+          const character = await getCharacter(sessionId, socket.data.playerId);
+          if (!character) {
             socket.emit("game:error", {
-              message: "The DM is still answering the last action. Try again in a moment.",
-              code: "DM_BUSY",
+              message: "Create your character first",
+              code: "NO_CHARACTER",
               timestamp: Date.now(),
             });
             return;
           }
-          busySessions.add(sessionId);
 
-          // Logs the turn, broadcasts it, and gets the AI response
-          try {
-            await getAIResponse(sessionId, socket.data.playerId, command);
-          } finally {
-            busySessions.delete(sessionId);
-          }
+          const refuse = (message: string, code: string) =>
+            socket.emit("game:error", { message, code, timestamp: Date.now() });
+          if ((await getQuest(sessionId))?.status !== "active") return refuse("The adventure is over.", "QUEST_OVER");
+          if (isDown(character)) return refuse("You're unconscious. A teammate can help you back up.", "DOWNED");
+          // Collected into the session's round; resolved again (and re-checked) when it closes
+          await submitAction(sessionId, socket.data.playerId, command);
           // The narrative will be broadcast via pub/sub
         } catch (error) {
           console.error("❌ Error processing command:", error);

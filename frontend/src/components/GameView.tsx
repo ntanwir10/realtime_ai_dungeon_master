@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import io, { Socket } from "socket.io-client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -15,14 +15,14 @@ import {
   Trash2,
   Sparkles,
   BookOpen,
-  Heart,
-  MapPin,
-  Package,
 } from "lucide-react";
 import StoryLog from "./StoryLog";
-import CommandInput from "./CommandInput";
+import ActionPanel from "./ActionPanel";
+import PartyPanel from "./PartyPanel";
+import QuestPanel from "./QuestPanel";
+import ShopPanel from "./ShopPanel";
+import { gainedItems, POTION, type Character, type ClassDef, type EnemyAttack, type LevelUp, type LogEntry, type Quest, type RoundInfo, type Roll, type Scene, type ShopItem } from "../types/game";
 import { useToast } from "./useToast";
-import { LoadingSpinner } from "./LoadingSpinner";
 import { FadeInContainer } from "./AnimatedCard";
 import { setLastSession, setOwnerToken } from "../lib/utils";
 
@@ -40,36 +40,55 @@ const createSocket = (): Socket => {
   return API_URL ? io(API_URL, options) : io(options);
 };
 
-interface GameUpdate {
-  playerId: string;
-  command: string;
-  narrative: string;
-  timestamp?: number;
-}
-
 interface HistoryEntry {
   playerId: string;
   action: string;
   text: string;
+  name?: string;
   timestamp: number;
 }
+
+// Server errors that belong to the character form
+const CREATE_ERROR_CODES = ["NAME_INVALID", "NAME_TAKEN", "CLASS_INVALID", "HAS_CHARACTER"];
+
+// Logged rolls and enemy attacks come back as a JSON string
+const parseList = <T,>(text: string): T[] => {
+  try {
+    const rolls = JSON.parse(text);
+    return Array.isArray(rolls) ? rolls : [];
+  } catch {
+    return [];
+  }
+};
+
+let nextEntryId = 0;
 
 // Turns a logged or broadcast action into a story-log entry
 const toEntry = (
   playerId: string,
   action: string,
   text: string,
-  timestamp?: number
-): GameUpdate =>
-  action === "narrative"
-    ? { playerId: "DM", command: "", narrative: text, timestamp }
+  timestamp?: number,
+  name?: string
+): LogEntry => {
+  const id = nextEntryId++;
+  return action === "rolls"
+    ? { id, playerId: "Dice", command: "", narrative: "", timestamp, rolls: parseList<Roll>(text) }
+    : action === "enemy_attacks"
+    ? { id, playerId: "Dice", command: "", narrative: "", timestamp, enemyAttacks: parseList<EnemyAttack>(text) }
+    : action === "narrative"
+    ? { id, playerId: "DM", command: "", narrative: text, timestamp }
+    : action === "system"
+    ? { id, playerId: "System", command: "", narrative: text, timestamp }
     : {
+        id,
         playerId:
-          playerId === myPlayerId ? "You" : `Player ${playerId.slice(0, 4)}`,
+          name ?? (playerId === myPlayerId ? "You" : `Player ${playerId.slice(0, 4)}`),
         command: "action",
         narrative: text,
         timestamp,
       };
+};
 
 // A secret key per browser; the server turns it into a stable public player id, so you
 // stay the same player (and keep your character) across refreshes and reconnects.
@@ -87,27 +106,33 @@ const getPlayerKey = () => {
 };
 let myPlayerId = ""; // set from game:joined
 
-interface Character {
-  location: string;
-  hp: number;
-  inventory: string[];
-}
-
 interface GameViewProps {
   sessionId: string; // an existing session id, or "new" to create one
+  campaign?: string; // the campaign id a new session starts with
   onExit: () => void;
 }
 
-function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
-  const [story, setStory] = useState<GameUpdate[]>([]);
+function GameView({ sessionId: requestedSession, campaign, onExit }: GameViewProps) {
+  const [story, setStory] = useState<LogEntry[]>([]);
+  // The DM's text so far; "" while narrating before the first chunk, null when not narrating
+  const [streaming, setStreaming] = useState<string | null>(null);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const myCharacterRef = useRef<Character | undefined>(undefined);
   const [sessionId, setSessionId] = useState(
     requestedSession === "new" ? "" : requestedSession
   );
   const [isConnected, setIsConnected] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
+  const [round, setRound] = useState<RoundInfo | null>(null);
+  const [accepted, setAccepted] = useState(0); // see CommandInput
   const [error, setError] = useState<string>("");
   const [copied, setCopied] = useState(false);
   const [characters, setCharacters] = useState<Record<string, Character>>({});
+  const [classes, setClasses] = useState<Record<string, ClassDef>>({});
+  const [shop, setShop] = useState<ShopItem[]>([]);
+  const [quest, setQuest] = useState<Quest | null>(null);
+  const [scene, setScene] = useState<Scene>({ enemies: [] });
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState("");
   const { showError, showSuccess, showInfo, showWarning } = useToast();
 
   // Create the socket once; socket.io itself retries up to 5 times
@@ -115,8 +140,19 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
     socket = createSocket();
     let retries = 0;
     // Keep only the last 50 entries to prevent memory issues
-    const append = (entry: GameUpdate) =>
+    const append = (entry: LogEntry) =>
       setStory((prevStory) => [...prevStory, entry].slice(-50));
+
+    // Tells you what the DM just did to your character
+    const announceChanges = (before: Character | undefined, after: Character) => {
+      if (!before) return;
+      const items = gainedItems(before.inventory, after.inventory);
+      if (items.length) showSuccess(`You got: ${items.join(", ")}`);
+      if (after.hp < before.hp) showWarning(`You lost ${before.hp - after.hp} HP`);
+      else if (after.hp > before.hp) showSuccess(`You healed ${after.hp - before.hp} HP`);
+      if (after.gold > before.gold) showSuccess(`You gained ${after.gold - before.gold} gold`);
+      else if (after.gold < before.gold) showInfo(`You spent ${before.gold - after.gold} gold`);
+    };
 
     // Socket event handlers with comprehensive error handling
     socket.on("connect", () => {
@@ -130,8 +166,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
     socket.on("disconnect", (reason) => {
       console.log("❌ Disconnected from server:", reason);
       setIsConnected(false);
-      // A reply sent while we're disconnected never reaches us, so don't wait for it
-      setIsLoading(false);
+      setStreaming(null);
       setError("Connection lost. Attempting to reconnect...");
       showWarning("Connection lost. Attempting to reconnect...");
     });
@@ -155,45 +190,107 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
         playerId: string;
         history: HistoryEntry[];
         characters?: Record<string, Character>;
+        character?: Character | null;
+        classes?: Record<string, ClassDef>;
+        shop?: ShopItem[];
+        quest?: Quest | null;
+        scene?: Scene;
+        suggestions?: string[];
+        round?: RoundInfo;
       }) => {
         console.log("✅ Joined session:", data.sessionId);
         myPlayerId = data.playerId;
         setLastSession(data.sessionId);
         setError("");
-        setCharacters(data.characters ?? {});
+        setCharacters({
+          ...(data.characters ?? {}),
+          ...(data.character ? { [data.playerId]: data.character } : {}),
+        });
+        setClasses(data.classes ?? {});
+        setShop(data.shop ?? []);
+        setQuest(data.quest ?? null);
+        setScene(data.scene ?? { enemies: [] });
+        setSuggestions(data.suggestions ?? []);
+        setStreaming(data.round?.resolving ? "" : null);
+        setRound(data.round ?? null);
+        setCreating(false);
         // Replace rather than append, so rejoining after a reconnect doesn't duplicate
         setStory(
           (data.history ?? []).map((h) =>
-            toEntry(h.playerId, h.action, h.text, h.timestamp)
+            toEntry(h.playerId, h.action, h.text, h.timestamp, h.name)
           )
         );
         showSuccess("Joined game session successfully");
       }
     );
 
+    socket.on("game:character_created", (data: { character: Character }) => {
+      setCharacters((prev) => ({ ...prev, [myPlayerId]: data.character }));
+      setCreating(false);
+      setCreateError("");
+    });
+
     socket.on(
       "game:update",
       (data: {
         type: string;
         playerId?: string;
+        name?: string;
+        text?: string;
         command?: string;
         narrative?: string;
+        rolls?: Roll[];
+        enemyAttacks?: EnemyAttack[];
         characters?: Record<string, Character>;
+        levelUps?: LevelUp[];
+        quest?: Quest;
+        scene?: Scene;
+        suggestions?: string[];
         timestamp: number;
         error?: boolean;
-      }) => {
-        // The server runs one AI call per session at a time, so anyone's command
-        // makes everyone wait, and any DM reply ends the wait
-        if (data.type === "command" && data.command) {
+      } & Partial<RoundInfo>) => {
+        // Your action reached the server (declared in the round, or played): the input may clear
+        if ((data.type === "round" && data.actions?.some((a) => a.playerId === myPlayerId)) || (data.type === "command" && data.playerId === myPlayerId)) {
+          setAccepted((n) => n + 1);
+        }
+        if (data.type === "round") {
+          setRound({
+            actions: data.actions ?? [],
+            waitingOn: data.waitingOn ?? [],
+            deadline: data.deadline ?? null,
+            resolving: !!data.resolving,
+          });
+          // Narrating begins and ends with the round; the final narrative also clears it
+          setStreaming((text) => (data.resolving ? text ?? "" : null));
+        } else if (data.type === "narrative_chunk" && typeof data.text === "string") {
+          setStreaming(data.text);
+        } else if (data.type === "command" && data.command) {
           append(
-            toEntry(data.playerId || "", "command", data.command, data.timestamp)
+            toEntry(data.playerId || "", "command", data.command, data.timestamp, data.name)
           );
-          setIsLoading(true);
+        } else if (data.type === "quest" && data.quest) {
+          setQuest(data.quest); // the quest ended outside a round (the last standing player left)
+        } else if (data.type === "party" && data.characters) {
+          // A purchase or a potion shows up here as a change to your own character
+          const mine = data.characters[myPlayerId];
+          if (mine) announceChanges(myCharacterRef.current, mine);
+          setCharacters(data.characters);
+        } else if (data.type === "system" && data.text) {
+          append(toEntry("System", "system", data.text, data.timestamp));
+        } else if (data.type === "rolls" && (data.rolls?.length || data.enemyAttacks?.length)) {
+          append({ id: nextEntryId++, playerId: "Dice", command: "", narrative: "", timestamp: data.timestamp, rolls: data.rolls, enemyAttacks: data.enemyAttacks, live: true });
         } else if (data.type === "narrative" && data.narrative) {
           append(toEntry("DM", "narrative", data.narrative, data.timestamp));
+          setStreaming(null);
+          if (data.suggestions) setSuggestions(data.suggestions);
+          const mine = data.characters?.[myPlayerId];
+          if (mine) announceChanges(myCharacterRef.current, mine);
+          const levelUp = data.levelUps?.find((l) => l.playerId === myPlayerId);
+          if (levelUp) showSuccess(`You reached level ${levelUp.level}!`);
           if (data.characters) setCharacters(data.characters);
-          setIsLoading(false);
-          setError(""); // e.g. a "DM is busy" notice is stale once the DM has answered
+          if (data.quest) setQuest(data.quest);
+          if (data.scene) setScene(data.scene);
+          setError(""); // a refusal notice is stale once the DM has answered
 
           if (data.error) {
             showWarning("AI response may be incomplete due to an error");
@@ -204,26 +301,17 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
 
     socket.on(
       "game:player_joined",
-      (data: { playerId: string; sessionId: string; timestamp: number }) => {
-        append({
-          playerId: "System",
-          command: "Player Joined",
-          narrative: `A new player has joined the adventure!`,
-          timestamp: data.timestamp,
-        });
+      (data: { playerId: string; name?: string; sessionId: string; timestamp: number }) => {
+        const text = data.name ? `${data.name} has rejoined the adventure.` : `A new player has joined the adventure!`;
+        append(toEntry("System", "system", text, data.timestamp));
         showInfo("A new player joined the session");
       }
     );
 
     socket.on(
       "game:player_left",
-      (data: { playerId: string; sessionId: string; timestamp: number }) => {
-        append({
-          playerId: "System",
-          command: "Player Left",
-          narrative: `A player has left the adventure.`,
-          timestamp: data.timestamp,
-        });
+      (data: { playerId: string; name?: string; sessionId: string; timestamp: number }) => {
+        append(toEntry("System", "system", `${data.name ?? "A player"} has left the adventure.`, data.timestamp));
         showInfo("A player left the session");
       }
     );
@@ -237,8 +325,14 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
       "game:error",
       (data: { message: string; code?: string; timestamp: number }) => {
         console.error("❌ Game error:", data.message);
+        // Any failure ends a pending create (a rate limit or server error would leave the form disabled)
+        setCreating(false);
+        // The character form shows its own errors; a page banner would outlive the fix
+        if (data.code && CREATE_ERROR_CODES.includes(data.code)) {
+          setCreateError(data.message);
+          return;
+        }
         setError(data.message);
-        setIsLoading(false);
         showError(data.message);
         if (data.code === "SESSION_NOT_FOUND" || data.code === "SESSION_FULL") onExit();
       }
@@ -265,6 +359,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
     fetch(`${API_URL}/api/game`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(campaign ? { campaign } : {}),
     })
       .then(async (response) => {
         const data = await response.json().catch(() => ({}));
@@ -291,7 +386,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [isConnected, sessionId, showSuccess, showError]);
+  }, [isConnected, sessionId, campaign, showSuccess, showError]);
 
   const handleCommand = useCallback(
     (command: string) => {
@@ -306,13 +401,24 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
         return;
       }
 
-      setIsLoading(true);
       setError("");
       showInfo(`Sending command: "${command}"`);
       socket.emit("game:command", { command });
     },
     [isConnected, showError, showInfo]
   );
+
+  const handleCreate = useCallback(
+    (name: string, cls: string) => {
+      setCreating(true);
+      setCreateError("");
+      socket.emit("game:create_character", { name, cls });
+    },
+    []
+  );
+
+  const handleBuy = useCallback((itemId: string) => socket.emit("game:buy", { itemId }), []);
+  const handleDrink = useCallback(() => socket.emit("game:use_item", { item: POTION }), []);
 
   const copySessionId = async () => {
     const link = `${window.location.origin}${window.location.pathname}?session=${sessionId}`;
@@ -332,6 +438,11 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
     setStory([]);
     showSuccess("Story log cleared successfully");
   };
+
+  const myCharacter: Character | undefined = characters[myPlayerId];
+  useEffect(() => {
+    myCharacterRef.current = myCharacter;
+  }, [myCharacter]);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-background to-muted/20">
@@ -439,7 +550,7 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="flex-1 overflow-y-auto">
-                  <StoryLog story={story} />
+                  <StoryLog story={story} streaming={streaming} />
                 </CardContent>
               </Card>
             </FadeInContainer>
@@ -447,118 +558,40 @@ function GameView({ sessionId: requestedSession, onExit }: GameViewProps) {
 
           {/* Command Panel */}
           <div className="space-y-6">
-            <FadeInContainer delay={300}>
-              <Card className="shadow-lg border-primary/10">
-                <CardHeader>
-                  <CardTitle className="flex items-center space-x-2">
-                    <Sparkles className="h-5 w-5 text-primary" />
-                    <span>Your Actions</span>
-                  </CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <CommandInput
-                    onCommand={handleCommand}
-                    disabled={isLoading}
-                  />
-                  {isLoading && (
-                    <div className="flex items-center justify-center mt-4 text-muted-foreground">
-                      <LoadingSpinner size="sm" text="AI is thinking..." />
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            </FadeInContainer>
-
-            {/* Party: each player's character (shared world state) */}
-            {Object.keys(characters).length > 0 && (
-              <FadeInContainer delay={350}>
-                <Card className="shadow-lg border-primary/10">
-                  <CardHeader>
-                    <CardTitle>Party</CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-4 text-sm">
-                    {Object.entries(characters).map(([id, character]) => (
-                      <div key={id} className="space-y-1">
-                        <div className="flex items-center justify-between">
-                          <span className="font-medium">
-                            {id === myPlayerId ? "You" : `Player ${id.slice(0, 4)}`}
-                          </span>
-                          <Badge
-                            variant={character.hp > 30 ? "secondary" : "destructive"}
-                          >
-                            <Heart className="h-3 w-3 mr-1" />
-                            {character.hp}/100
-                          </Badge>
-                        </div>
-                        <p className="flex items-center text-muted-foreground">
-                          <MapPin className="h-3 w-3 mr-1 shrink-0" />
-                          {character.location}
-                        </p>
-                        <p className="flex items-center text-muted-foreground">
-                          <Package className="h-3 w-3 mr-1 shrink-0" />
-                          {character.inventory.length
-                            ? character.inventory.join(", ")
-                            : "Empty-handed"}
-                        </p>
-                      </div>
-                    ))}
-                  </CardContent>
-                </Card>
+            {quest && (
+              <FadeInContainer delay={250}>
+                <QuestPanel quest={quest} scene={scene} />
               </FadeInContainer>
             )}
 
-            {/* Quick Commands */}
-            <FadeInContainer delay={400}>
-              <Card className="shadow-lg border-primary/10">
-                <CardHeader>
-                  <CardTitle>Quick Commands</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="w-full justify-start hover:bg-primary/5 transition-colors"
-                    onClick={() => handleCommand("look around")}
-                    disabled={isLoading}
-                  >
-                    Look around
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="w-full justify-start hover:bg-primary/5 transition-colors"
-                    onClick={() => handleCommand("check inventory")}
-                    disabled={isLoading}
-                  >
-                    Check inventory
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="w-full justify-start hover:bg-primary/5 transition-colors"
-                    onClick={() => handleCommand("help")}
-                    disabled={isLoading}
-                  >
-                    Help
-                  </Button>
-                </CardContent>
-              </Card>
+            <FadeInContainer delay={300}>
+              <ActionPanel
+                quest={quest}
+                myCharacter={myCharacter}
+                myPlayerId={myPlayerId}
+                classes={classes}
+                round={round}
+                suggestions={suggestions}
+                creating={creating}
+                createError={createError}
+                onCommand={handleCommand}
+                onCreate={handleCreate}
+                onExit={onExit}
+                accepted={accepted}
+              />
             </FadeInContainer>
 
-            {/* Game Tips */}
-            <FadeInContainer delay={500}>
-              <Card className="shadow-lg border-primary/10">
-                <CardHeader>
-                  <CardTitle>Tips</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-2 text-sm text-muted-foreground">
-                  <p>• Be descriptive with your actions</p>
-                  <p>• Use "talk to [character]" for dialogue</p>
-                  <p>• Try "examine [object]" for details</p>
-                  <p>• Use "go [direction]" to move</p>
-                </CardContent>
-              </Card>
-            </FadeInContainer>
+            {myCharacter && shop.length > 0 && (
+              <FadeInContainer delay={325}>
+                <ShopPanel shop={shop} character={myCharacter} quest={quest} scene={scene} resolving={!!round?.resolving} onBuy={handleBuy} />
+              </FadeInContainer>
+            )}
+
+            {Object.keys(characters).length > 0 && (
+              <FadeInContainer delay={350}>
+                <PartyPanel characters={characters} classes={classes} myPlayerId={myPlayerId} questActive={quest?.status !== "lost" && quest?.status !== "won"} resolving={!!round?.resolving} onDrink={handleDrink} />
+              </FadeInContainer>
+            )}
           </div>
         </div>
       </div>
