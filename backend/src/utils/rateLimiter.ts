@@ -43,7 +43,7 @@ export const generalLimiter = createRateLimiter(
 
 export const sessionCreationLimiter = createRateLimiter(
   5 * 60 * 1000, // 5 minutes
-  5, // 5 session creations per 5 minutes
+  Number(process.env.SESSION_CREATE_LIMIT) || 5, // session creations per 5 minutes
   "Too many session creation attempts. Please wait before creating another session."
 );
 
@@ -58,6 +58,8 @@ export const loreLimiter = createRateLimiter(
 // costs an OpenAI call; every join costs several Redis writes and a room broadcast.
 export const COMMANDS_PER_MINUTE = 20;
 export const JOINS_PER_MINUTE = 60;
+// Character creation, buying and using items
+export const ACTIONS_PER_MINUTE = 30;
 
 async function withinBudget(kind: string, ip: string, perMinute: number): Promise<boolean> {
   const key = `ratelimit:${kind}:${ip}`;
@@ -72,3 +74,4 @@ async function withinBudget(kind: string, ip: string, perMinute: number): Promis
 
 export const allowCommand = (ip: string) => withinBudget("commands", ip, COMMANDS_PER_MINUTE);
 export const allowJoin = (ip: string) => withinBudget("joins", ip, JOINS_PER_MINUTE);
+export const allowAction = (ip: string) => withinBudget("actions", ip, ACTIONS_PER_MINUTE);

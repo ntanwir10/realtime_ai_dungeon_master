@@ -13,6 +13,8 @@ function App() {
     new URLSearchParams(window.location.search).get("session")
   );
 
+  const [campaign, setCampaign] = useState<string | undefined>();
+
   const handleExit = useCallback(() => {
     window.history.replaceState({}, "", "/");
     setCurrentSession(null);
@@ -26,12 +28,16 @@ function App() {
             {!currentSession ? (
               <LandingPage
                 onJoinSession={setCurrentSession}
-                onCreateSession={() => setCurrentSession("new")}
+                onCreateSession={(campaignId) => {
+                  setCampaign(campaignId);
+                  setCurrentSession("new");
+                }}
               />
             ) : (
               <GameView
                 key={currentSession}
                 sessionId={currentSession}
+                campaign={campaign}
                 onExit={handleExit}
               />
             )}

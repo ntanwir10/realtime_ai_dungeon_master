@@ -6,9 +6,10 @@ import { Send, Loader2 } from "lucide-react";
 interface CommandInputProps {
   onCommand: (command: string) => void;
   disabled?: boolean;
+  hint?: string; // replaces the default hint, e.g. what sending does during a round
 }
 
-function CommandInput({ onCommand, disabled = false }: CommandInputProps) {
+function CommandInput({ onCommand, disabled = false, hint }: CommandInputProps) {
   const [command, setCommand] = useState("");
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -45,7 +46,7 @@ function CommandInput({ onCommand, disabled = false }: CommandInputProps) {
         </Button>
       </div>
       <p className="text-xs text-muted-foreground">
-        Be descriptive with your actions for better AI responses
+        {hint ?? "Be descriptive with your actions for better AI responses"}
       </p>
     </form>
   );

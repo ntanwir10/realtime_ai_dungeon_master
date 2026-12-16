@@ -19,10 +19,13 @@ const BASE = `http://localhost:${PORT}`;
 const ADMIN_TOKEN = "test-admin-token";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Fake OpenAI: free and deterministic. Chat replies echo the "story so far" from the prompt
-// (so tests can see what history the DM got) and take 1.5s (so the one-call lock is testable).
+// Fake OpenAI: free and deterministic. It answers by schema name: dm_checks (the referee) and
+// dm_turn (the narrator, whose replies echo the "story so far" from the prompt so tests can see
+// what history the DM got, and take 1.5s so the one-round lock is testable).
 let chatCalls = 0;
+let summaryCalls = 0;
 let promptsWithLore = 0;
+const lastPrompts = {}; // schema name -> the last prompt (system and user text) it received
 const fakeOpenAI = http.createServer((req, res) => {
   let body = "";
   req.on("data", (chunk) => (body += chunk));
@@ -36,23 +39,85 @@ const fakeOpenAI = http.createServer((req, res) => {
       return res.end(JSON.stringify({ object: "list", data: [{ object: "embedding", index: 0, embedding }], model: "fake", usage: { prompt_tokens: 0, total_tokens: 0 } }));
     }
     if (req.url.endsWith("/chat/completions")) {
-      chatCalls++;
       const prompt = (json.messages ?? []).map((m) => m.content).join("\n");
+      const schemaName = json.response_format?.json_schema?.name;
+      if (schemaName === "dm_summary") {
+        // Counted apart from chatCalls: summaries run in the background, after a round
+        summaryCalls++;
+        lastPrompts.dm_summary = prompt;
+        if (prompt.includes("fail summary")) {
+          res.statusCode = 500;
+          return res.end(JSON.stringify({ error: { message: "boom" } }));
+        }
+        const n = (prompt.split("Recent events:\n")[1] ?? "").split("\n").filter(Boolean).length;
+        const content = JSON.stringify({ summary: `Recap: ${n} events` });
+        return res.end(JSON.stringify({ id: "fake", object: "chat.completion", created: 0, model: "fake", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } }));
+      }
+      chatCalls++;
       if (prompt.includes("RELEVANT WORLD KNOWLEDGE")) promptsWithLore++;
-      const story = prompt.split("Story so far")[1]?.split(" now does:")[0] ?? "";
-      const narrative = `The DM recalls: ${story.trim()}`;
-      // Structured turn when asked for one: every turn moves the actor, costs 5 HP and gives a key
-      // An action that mentions rambling gets a reply cut off mid-JSON, as at max_tokens
-      const cutOff = /now does: "[^"]*ramble/.test(prompt);
-      // ...and one that drops something loses a key instead of gaining one
-      const drop = /now does: "[^"]*drop/.test(prompt);
-      const content = cutOff
-        ? '{"narrative": "And so the tale goes on and on'
-        : json.response_format
-        ? JSON.stringify({ narrative, location: "The Dark Forest", hp_change: -5, items_gained: drop ? [] : ["glowing red key"], items_lost: drop ? ["glowing red key"] : [] })
-        : narrative;
+      const props = json.response_format?.json_schema?.schema?.properties;
+      if (schemaName) lastPrompts[schemaName] = prompt;
+      // Only the actions decide what the fake does (the rules text mentions "looking" and "impossible")
+      const actions = prompt.split("Actions")[1] ?? "";
+      let content = `The DM recalls: ${prompt.split("Story so far:")[1]?.split("\n\nActions this round")[0]?.trim() ?? ""}`;
+      if (schemaName === "dm_checks") {
+        const labels = props.checks.items.properties.player.enum;
+        // An attack targets the first living enemy offered by the schema
+        const foe = props.checks.items.properties.target.enum.find((id) => id !== "none") ?? "none";
+        const check = /look/.test(actions)
+          ? { stat: "none", dc: 10, target: "none" }
+          : /impossible/.test(actions)
+          ? { stat: "dex", dc: 30, target: "none" }
+          : /hard/.test(actions)
+          ? { stat: "str", dc: 12, target: "none" }
+          : /attack/.test(actions)
+          ? { stat: "str", dc: 10, target: foe }
+          : { stat: "str", dc: 10, target: "none" };
+        content = JSON.stringify({ checks: labels.map((player) => ({ player, ...check, reason: "Testing" })) });
+      } else if (schemaName === "dm_turn") {
+        const labels = props.changes.items.properties.player.enum;
+        const narrative = content;
+        // An action that mentions rambling gets a reply cut off mid-JSON, as at max_tokens
+        // ...and one that drops something loses a key instead of gaining one
+        const drop = /does: "[^"]*drop/.test(actions);
+        const change = (player, extra) => ({ player, location: null, hp_change: 0, items_gained: [], items_lost: [], gold_change: 0, ...extra });
+        const changes = [
+          change(labels[0], {
+            location: "The Dark Forest",
+            hp_change: /smite/.test(actions) ? -50 : -5,
+            items_gained: /hoard/.test(actions) ? ["a", "b", "c", "d", "e"] : drop ? [] : ["glowing red key"],
+            items_lost: drop ? ["glowing red key"] : [],
+            gold_change: /loot/.test(actions) ? 99 : 0,
+          }),
+        ];
+        if (/hurt my friend/.test(actions)) changes.push(change(labels[1], { hp_change: -3 }));
+        content = /does: "[^"]*ramble/.test(actions)
+          ? '{"narrative": "And so the tale goes on and on'
+          : JSON.stringify({
+              narrative,
+              changes,
+              quest_complete: /complete the quest/.test(actions),
+              new_enemies: /ambush/.test(actions) ? [{ name: "Goblin", hp: 8 }, { name: "Ogre", hp: 99 }] : [],
+              enemies_gone: /flee/.test(actions) ? props.enemies_gone.items.enum.filter((id) => id !== "none") : [],
+              suggestions: /suggest-mess/.test(actions) ? ["  Look\n around  ", "x".repeat(100), "", "Fourth", "Fifth"] : ["Search the room", "Talk to the stranger", "Check the door"],
+            });
+      }
       const reply = { id: "fake", object: "chat.completion", created: 0, model: "fake", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } };
-      return setTimeout(() => res.end(JSON.stringify(reply)), 1500);
+      if (schemaName === "dm_turn" && json.stream) {
+        // Server-sent events: the JSON arrives in 8 pieces, 100 ms apart, after 700 ms (1.5 s in all, as before)
+        res.setHeader("Content-Type", "text/event-stream");
+        const size = Math.ceil(content.length / 8);
+        const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ id: "fake", object: "chat.completion.chunk", created: 0, model: "fake", choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+        return setTimeout(async () => {
+          for (let i = 0; i < content.length; i += size) {
+            res.write(chunk({ content: content.slice(i, i + size) }));
+            await sleep(100);
+          }
+          res.write(chunk({}, "stop"));
+          res.end("data: [DONE]\n\n");
+        }, 700);
+      }
+      return setTimeout(() => res.end(JSON.stringify(reply)), schemaName === "dm_turn" ? 1500 : 0);
     }
     res.statusCode = 404;
     res.end("{}");
@@ -84,8 +149,8 @@ async function waitFor(socket, event, predicate = () => true, ms = 10000) {
   throw new Error(`timed out waiting for ${event}`);
 }
 
-async function createSession() {
-  const res = await fetch(`${BASE}/api/game`, { method: "POST" });
+async function createSession(body) {
+  const res = await fetch(`${BASE}/api/game`, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : { method: "POST" });
   assert.equal(res.status, 201);
   return res.json();
 }
@@ -98,11 +163,19 @@ async function clearLimit(kind) {
 
 const newKey = () => `test-key-${Math.random().toString(36).slice(2)}-${Date.now()}`;
 
-async function join(socket, sessionId, playerKey = newKey()) {
+// Creates the player's character and waits for it (a fighter named after the key unless told otherwise)
+async function createChar(socket, name = `P${socket.playerKey.replace(/\W/g, "").slice(7, 17)}`, cls = "fighter") {
+  socket.emit("game:create_character", { name, cls });
+  return (await waitFor(socket, "game:character_created")).character;
+}
+
+// Joins and, unless { create: false }, makes a character (a returning player already has one)
+async function join(socket, sessionId, playerKey = newKey(), { create = true } = {}) {
   socket.emit("game:join", { sessionId, playerKey });
   const joined = await waitFor(socket, "game:joined");
   socket.playerKey = playerKey;
   socket.playerId = joined.playerId;
+  if (create && !joined.character) joined.character = await createChar(socket);
   return joined;
 }
 
@@ -126,6 +199,10 @@ before(async () => {
       OPENAI_BASE_URL: `http://127.0.0.1:${fakeOpenAI.address().port}/v1`,
       ADMIN_TOKEN,
       NODE_ENV: "test",
+      TEST_D20: "15",
+      ROUND_WINDOW_MS: "1500",
+      SESSION_CREATE_LIMIT: "1000",
+      SUMMARY_EVERY: "2",
     },
   });
   server.stdout.on("data", (d) => (backendOutput += d));
@@ -151,22 +228,25 @@ test("a turn is broadcast to every player with who acted", async () => {
   assert.ok(session.ownerToken.length >= 32, "create returns an owner token");
   host = await connect();
   guest = await connect();
-  await join(host, session.sessionId);
+  host.character = (await join(host, session.sessionId)).character;
   await join(guest, session.sessionId);
 
   host.emit("game:command", { command: "My name is Zorblax. I pocket a glowing red key." });
   const command = await waitFor(guest, "game:update", (d) => d.type === "command");
   assert.equal(command.playerId, host.playerId);
+  assert.equal(command.name, (await redis.hGet(`game:${session.sessionId}:characters`, host.playerId)).match(/"name":"([^"]+)"/)[1]);
   assert.notEqual(host.playerId, host.id, "player id is stable, not the socket id");
   assert.match(command.command, /Zorblax/);
   const narrative = await waitFor(guest, "game:update", (d) => d.type === "narrative");
-  assert.equal(narrative.playerId, host.playerId);
   await waitFor(host, "game:update", (d) => d.type === "narrative");
 
   // World state: the DM's changes are applied to the acting player and broadcast
   const me = narrative.characters[host.playerId];
-  assert.deepEqual(me, { location: "The Dark Forest", hp: 95, inventory: ["glowing red key"] });
-  assert.equal(narrative.characters[guest.playerId].hp, 100, "other players are unchanged");
+  assert.equal(me.cls, "fighter");
+  assert.equal(me.location, "The Dark Forest");
+  assert.equal(me.hp, 25, "a fighter starts at 30 HP and the fake DM takes 5");
+  assert.deepEqual(me.inventory, ["Longsword", "Shield", "Healing Potion", "glowing red key"]);
+  assert.equal(narrative.characters[guest.playerId].hp, 30, "other players are unchanged");
   const stored = JSON.parse(await redis.hGet(`game:${session.sessionId}:characters`, host.playerId));
   assert.deepEqual(stored, me);
 });
@@ -175,7 +255,9 @@ test("reconnecting with the same key keeps your player id and character", async 
   const again = await connect();
   const joined = await join(again, session.sessionId, host.playerKey);
   assert.equal(joined.playerId, host.playerId);
-  assert.equal(joined.characters[host.playerId].hp, 95);
+  assert.equal(joined.characters[host.playerId].hp, 25);
+  assert.equal(joined.character.name, joined.characters[host.playerId].name, "joined carries your own character");
+  assert.ok(joined.classes.fighter && joined.classes.rogue && joined.classes.mage, "joined carries the class list");
   again.close();
   await sleep(300);
   assert.equal(await redis.sIsMember(`game:${session.sessionId}:players`, host.playerId), 1, "closing a second tab doesn't remove the player");
@@ -192,10 +274,137 @@ test("the DM is given earlier turns", async () => {
 test("late joiners get the history, and session keys expire", async () => {
   const late = await connect();
   const joined = await join(late, session.sessionId);
-  assert.equal(joined.history.length, 4);
-  assert.equal(joined.history[0].playerId, host.playerId, "history uses stable player ids");
+  assert.equal(joined.history.length, 9, "the opening, two joins, a command, its roll and the reply");
+  const first = joined.history.find((h) => h.action === "command");
+  assert.equal(first.playerId, host.playerId, "history uses stable player ids");
+  assert.equal(first.name, host.character.name, "and carries the character name");
+  assert.equal(joined.history.filter((h) => h.action === "system").length, 2);
   assert.ok(joined.history.some((h) => h.playerId === "DM" && h.action === "narrative"));
+  assert.equal(joined.history.filter((h) => h.action === "rolls").length, 2);
   assert.ok((await redis.ttl(`game:${session.sessionId}:state`)) > 0);
+  assert.ok((await redis.ttl(`game:${session.sessionId}:scene`)) > 0, "the scene expires with the session");
+  late.close();
+});
+
+test("character creation refuses bad names and classes, duplicates and a second character", async () => {
+  await clearLimit("actions");
+  const fresh = await createSession();
+  const [a, b] = [await connect(), await connect()];
+  await join(a, fresh.sessionId, undefined, { create: false });
+  await join(b, fresh.sessionId, undefined, { create: false });
+  const refuse = async (socket, payload) => {
+    socket.emit("game:create_character", payload);
+    return (await waitFor(socket, "game:error")).code;
+  };
+  for (const name of ["DM", "system", "  YOU ", "a<b>", "", "   ", "x".repeat(25), 42, null]) {
+    assert.equal(await refuse(a, { name, cls: "fighter" }), "NAME_INVALID", JSON.stringify(name));
+  }
+  for (const cls of ["paladin", "toString", undefined, 7]) {
+    assert.equal(await refuse(a, { name: "Aria", cls }), "CLASS_INVALID", JSON.stringify(cls));
+  }
+  assert.equal(await redis.hLen(`game:${fresh.sessionId}:characters`), 0, "refused attempts store nothing");
+
+  a.emit("game:create_character", { name: "  Aria   Vale ", cls: "mage" });
+  const { character } = await waitFor(a, "game:character_created");
+  assert.equal(character.name, "Aria Vale", "whitespace is collapsed");
+  assert.equal(character.hp, 20);
+  assert.equal(character.gold, 10);
+  const party = await waitFor(b, "game:update", (d) => d.type === "party");
+  assert.equal(party.characters[a.playerId].name, "Aria Vale");
+  assert.match((await waitFor(b, "game:update", (d) => d.type === "system")).text, /Aria Vale the Mage joins the party/);
+  assert.equal(await redis.ttl(`game:${fresh.sessionId}:names`) > 0, true, "the names key expires with the session");
+
+  assert.equal(await refuse(b, { name: "aria  vale", cls: "rogue" }), "NAME_TAKEN", "names are unique ignoring case");
+  assert.equal(await refuse(a, { name: "Someone Else", cls: "fighter" }), "HAS_CHARACTER", "one character per player");
+  assert.equal((await redis.hGet(`game:${fresh.sessionId}:characters`, a.playerId)).includes("Aria Vale"), true);
+
+  // Both players race for one name: exactly one wins
+  const c = await connect();
+  const d = await connect();
+  await join(c, fresh.sessionId, undefined, { create: false });
+  await join(d, fresh.sessionId, undefined, { create: false });
+  for (const s of [c, d]) s.emit("game:create_character", { name: "Bram", cls: "rogue" });
+  const outcomes = await Promise.all([c, d].map(async (s) => {
+    for (let i = 0; i < 100; i++) {
+      const m = s.inbox.find((x) => x.event === "game:character_created" || x.event === "game:error");
+      if (m) return m.event === "game:character_created" ? "created" : m.data.code;
+      await sleep(50);
+    }
+  }));
+  assert.deepEqual(outcomes.sort(), ["NAME_TAKEN", "created"]);
+
+  // A character in the old format (no name) counts as none
+  const old = await connect();
+  old.playerKey = newKey();
+  old.emit("game:join", { sessionId: fresh.sessionId, playerKey: old.playerKey });
+  old.playerId = (await waitFor(old, "game:joined")).playerId;
+  await redis.hSet(`game:${fresh.sessionId}:characters`, old.playerId, JSON.stringify({ location: "x", hp: 100, inventory: [] }));
+  old.emit("game:join", { sessionId: fresh.sessionId, playerKey: old.playerKey });
+  assert.equal((await waitFor(old, "game:joined")).character, null);
+  assert.equal((await createChar(old, "Oldtimer")).name, "Oldtimer");
+  [a, b, c, d, old].forEach((s) => s.close());
+});
+
+test("a command without a character is refused before any AI call; names reach the prompt history", async () => {
+  await clearLimit("actions");
+  const fresh = await createSession();
+  const a = await connect();
+  const b = await connect();
+  await join(a, fresh.sessionId, undefined, { create: false });
+  await join(b, fresh.sessionId);
+  const calls = chatCalls;
+  a.emit("game:command", { command: "I attack the air" });
+  assert.equal((await waitFor(a, "game:error")).code, "NO_CHARACTER");
+  await sleep(200);
+  assert.equal(chatCalls, calls);
+
+  await createChar(a, "Aria", "rogue");
+  a.emit("game:command", { command: "I wave" });
+  await waitFor(b, "game:update", (d) => d.type === "narrative");
+  b.emit("game:command", { command: "I nod" });
+  const narrative = await waitFor(b, "game:update", (d) => d.type === "narrative");
+  assert.match(narrative.narrative, /Aria: I wave/, "history lines use the character name");
+  assert.doesNotMatch(narrative.narrative, /Player [0-9a-f]{4}/);
+  assert.equal(chatCalls - calls, 4, "a referee call and a narrate call per action");
+  a.close();
+  b.close();
+});
+
+test("a summary is stored every SUMMARY_EVERY rounds, reaches the prompt and joiners; a failed one keeps the old one", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const key = `game:${sessionId}:state`;
+  const s = await connect();
+  await join(s, sessionId);
+  await say(s, "I look at the door");
+  assert.equal(await redis.hGet(key, "summary"), "");
+  assert.equal(await redis.hGet(key, "rounds_since_summary"), "1");
+  await say(s, "I knock on the door");
+  for (let i = 0; i < 50 && !(await redis.hGet(key, "summary")); i++) await sleep(100);
+  assert.match(await redis.hGet(key, "summary"), /^Recap: \d+ events$/);
+  assert.equal(await redis.hGet(key, "rounds_since_summary"), "0");
+  assert.match(lastPrompts.dm_summary, /The quest: The Missing Merchant/);
+  assert.match(lastPrompts.dm_summary, /I knock on the door/);
+  const stored = await redis.hGet(key, "summary");
+
+  const third = await say(s, "I look around");
+  assert.equal(third.quest.summary, stored, "players get the summary with the quest");
+  assert.match(lastPrompts.dm_turn, new RegExp(`Summary of the adventure so far: ${stored}\\n\\nStory so far:`));
+  const late = await connect();
+  assert.equal((await join(late, sessionId, undefined, { create: false })).quest.summary, stored);
+
+  // The next summary call fails: the old summary stays, the counter keeps counting, the backend lives
+  const before = summaryCalls;
+  await say(s, "I fail summary on purpose");
+  for (let i = 0; i < 50 && summaryCalls === before; i++) await sleep(100);
+  await sleep(300);
+  assert.equal(await redis.hGet(key, "summary"), stored);
+  assert.equal(await redis.hGet(key, "rounds_since_summary"), "2");
+  const after = await say(s, "I look again");
+  assert.equal(after.quest.summary, stored);
+  assert.equal((await fetch(`${BASE}/api/sessions`)).status, 200, "the backend is still up");
+  s.close();
   late.close();
 });
 
@@ -208,26 +417,142 @@ test("invalid commands are rejected without an AI call", async () => {
   assert.equal(chatCalls, before);
 });
 
-test("one AI call per session at a time, and a per-IP command budget", async () => {
+test("commands sent while a round resolves wait for the next round; a per-IP command budget", async () => {
+  await clearLimit("commands");
+  const { sessionId } = await createSession();
+  const a = await connect();
+  await join(a, sessionId);
   const before = chatCalls;
-  host.inbox.length = 0; // drop replies from earlier turns so we wait for the burst's own
-  for (let i = 0; i < 25; i++) host.emit("game:command", { command: `burst ${i}` });
-  await waitFor(host, "game:update", (d) => d.type === "narrative");
+  a.emit("game:command", { command: "burst first" });
+  await waitFor(a, "game:update", (d) => d.type === "round" && d.resolving);
+  for (let i = 0; i < 24; i++) a.emit("game:command", { command: `burst ${i}` });
+  await waitFor(a, "game:update", (d) => d.type === "narrative");
+  await waitFor(a, "game:update", (d) => d.type === "narrative");
   await sleep(300);
-  const codes = host.inbox.filter((m) => m.event === "game:error").map((m) => m.data.code);
-  assert.equal(chatCalls - before, 1, "only one AI call for the whole burst");
-  assert.ok(codes.includes("DM_BUSY"));
+  const codes = a.inbox.filter((m) => m.event === "game:error").map((m) => m.data.code);
+  assert.equal(chatCalls - before, 4, "two rounds (a referee and a narrate call each): the burst waited, it wasn't refused");
+  assert.equal((lastPrompts.dm_checks.split("Actions:")[1].match(/does:/g) ?? []).length, 1, "queued commands share one round, one action per player");
+  assert.ok(!codes.includes("DM_BUSY"));
   assert.ok(codes.includes("RATE_LIMITED"));
-  host.inbox.length = 0;
+  a.close();
+});
+
+// Two players with characters in a session of their own
+async function duo() {
+  await clearLimit("commands");
+  const created = await createSession();
+  const [a, b] = [await connect(), await connect()];
+  await join(a, created.sessionId);
+  await join(b, created.sessionId);
+  return { ...created, a, b };
+}
+const roundUpdate = (socket, predicate) => waitFor(socket, "game:update", (d) => d.type === "round" && predicate(d));
+
+test("a round waits for the other active players, takes the latest action, and idle players aren't waited on", async () => {
+  const { a, b } = await duo();
+  const calls = chatCalls;
+  a.emit("game:command", { command: "I wave" });
+  const waiting = await roundUpdate(b, (d) => d.waitingOn.length === 1);
+  assert.equal(waiting.waitingOn[0].playerId, b.playerId);
+  assert.equal(waiting.actions[0].text, "I wave");
+  assert.equal(waiting.actions[0].playerId, a.playerId);
+  assert.ok(waiting.deadline > Date.now(), "the status carries a deadline");
+  a.emit("game:command", { command: "I nod" });
+  await roundUpdate(b, (d) => d.actions[0]?.text === "I nod");
+  await sleep(300);
+  assert.equal(chatCalls, calls, "no AI call while the round is open");
+
+  // B completes the round: both actions, one referee call and one narrate call
+  b.emit("game:command", { command: "I cheer" });
+  await waitFor(a, "game:update", (d) => d.type === "narrative");
+  assert.equal(chatCalls - calls, 2);
+  const actions = lastPrompts.dm_checks.split("Actions:")[1];
+  assert.match(actions, /P1 .* does: "I nod"/);
+  assert.match(actions, /P2 .* does: "I cheer"/);
+  assert.doesNotMatch(actions, /I wave/, "the replaced action is gone");
+  const done = await roundUpdate(a, (d) => !d.resolving && !d.actions.length);
+  assert.equal(done.deadline, null);
+
+  // B doesn't act: the window closes and the round runs with A alone
+  a.inbox.length = 0;
+  a.emit("game:command", { command: "I wave" });
+  await waitFor(a, "game:update", (d) => d.type === "narrative");
+  assert.doesNotMatch(lastPrompts.dm_checks.split("Actions:")[1], /\bP2 /, "no second actor (label, not a name fragment)");
+
+  // B sat that round out, so A's next action doesn't wait for them
+  const sent = Date.now();
+  a.emit("game:command", { command: "I wave again" });
+  await waitFor(a, "game:update", (d) => d.type === "command");
+  assert.ok(Date.now() - sent < 1000, "resolved at once");
+  await waitFor(a, "game:update", (d) => d.type === "narrative");
+  a.close();
+  b.close();
+});
+
+test("a player leaving unblocks the round that was waiting on them", async () => {
+  const { a, b } = await duo();
+  a.emit("game:command", { command: "I wave" });
+  await roundUpdate(a, (d) => d.waitingOn.length === 1);
+  const left = Date.now();
+  b.close();
+  await waitFor(a, "game:update", (d) => d.type === "command");
+  assert.ok(Date.now() - left < 1000, "resolved without waiting for the window");
+  await waitFor(a, "game:update", (d) => d.type === "narrative");
+  a.close();
+});
+
+test("deleting a session clears its pending round", async () => {
+  const { sessionId, ownerToken, a, b } = await duo();
+  const calls = chatCalls;
+  a.emit("game:command", { command: "I wave" });
+  await roundUpdate(a, (d) => d.waitingOn.length === 1);
+  const res = await fetch(`${BASE}/api/sessions/${sessionId}`, { method: "DELETE", headers: { "X-Owner-Token": ownerToken } });
+  assert.equal(res.status, 200);
+  await sleep(2200); // past the 1.5s window
+  assert.equal(chatCalls, calls, "no AI call for the deleted session");
+  assert.equal(await redis.exists(`game:${sessionId}:events`), 0, "no orphan keys");
+  assert.equal((await fetch(`${BASE}/api/health`)).status, 200, "the backend is still up");
+  a.close();
+  b.close();
+});
+
+test("a queued action from a player who went down is dropped at resolution", async () => {
+  const setHp = async (sessionId, id, hp) => {
+    const raw = JSON.parse(await redis.hGet(`game:${sessionId}:characters`, id));
+    await redis.hSet(`game:${sessionId}:characters`, id, JSON.stringify({ ...raw, hp }));
+  };
+  let { sessionId, a, b } = await duo();
+  a.emit("game:command", { command: "I wave" });
+  await roundUpdate(b, (d) => d.actions.length === 1);
+  await setHp(sessionId, a.playerId, 0);
+  b.emit("game:command", { command: "I cheer" });
+  await waitFor(b, "game:update", (d) => d.type === "narrative");
+  assert.doesNotMatch(lastPrompts.dm_checks.split("Actions:")[1], /I wave/, "A's action was dropped");
+  assert.match(lastPrompts.dm_checks.split("Actions:")[1], /I cheer/);
+  a.close();
+  b.close();
+
+  // Nobody left to act: the window closes without an AI call
+  ({ sessionId, a, b } = await duo());
+  const calls = chatCalls;
+  a.emit("game:command", { command: "I wave" });
+  await roundUpdate(b, (d) => d.actions.length === 1);
+  await setHp(sessionId, a.playerId, 0);
+  await sleep(2000);
+  assert.equal(chatCalls, calls);
+  a.close();
+  b.close();
 });
 
 test("losing an item removes one copy, not every copy", async () => {
   await clearLimit("commands"); // the burst used this IP's budget
   const key = `game:${session.sessionId}:characters`;
-  assert.deepEqual(JSON.parse(await redis.hGet(key, host.playerId)).inventory, ["glowing red key", "glowing red key"]);
+  // Two copies of the key, set directly so this test doesn't depend on earlier rounds
+  const me = JSON.parse(await redis.hGet(key, host.playerId));
+  await redis.hSet(key, host.playerId, JSON.stringify({ ...me, inventory: [...me.inventory.slice(0, 3), "glowing red key", "glowing red key"] }));
   host.emit("game:command", { command: "I drop a key" });
   const narrative = await waitFor(host, "game:update", (d) => d.type === "narrative");
-  assert.deepEqual(narrative.characters[host.playerId].inventory, ["glowing red key"]);
+  assert.deepEqual(narrative.characters[host.playerId].inventory.slice(3), ["glowing red key"]);
   host.inbox.length = 0;
 });
 
@@ -258,6 +583,7 @@ test("only the owner can delete; players are told and later commands refused", a
   assert.equal((await waitFor(host, "game:error")).code, "SESSION_NOT_FOUND");
   await sleep(300);
   assert.equal(await redis.exists(`game:${session.sessionId}:events`), 0, "no orphan keys");
+  assert.equal(await redis.exists(`game:${session.sessionId}:scene`), 0, "the scene goes with the session");
 });
 
 test("lore: POST needs the admin token, GET hides embeddings", async () => {
@@ -301,10 +627,82 @@ test("players who join at the same moment get each update once", async () => {
     s.emit("game:join", { sessionId: fresh.sessionId, playerKey: s.playerKey });
   }
   for (const s of pair) s.playerId = (await waitFor(s, "game:joined")).playerId;
+  for (const s of pair) await createChar(s);
   pair.sessionId = fresh.sessionId;
   await redis.publish(`game:${fresh.sessionId}:updates`, JSON.stringify({ type: "narrative", narrative: "once-probe" }));
   await sleep(500);
   for (const s of pair) assert.equal(s.inbox.filter((m) => m.data?.narrative === "once-probe").length, 1);
+});
+
+test("dice: the server rolls before the story, and the roll is final", async () => {
+  await clearLimit("commands");
+  const [a, b] = pair; // fresh fighters (30 HP) in a session of their own
+  const stored = async (id) => JSON.parse(await redis.hGet(`game:${pair.sessionId}:characters`, id));
+  // Runs one command; the rolls update (null if none) must already be in the inbox when the story arrives
+  const turn = async (command) => {
+    a.inbox.length = 0;
+    a.emit("game:command", { command });
+    const narrative = await waitFor(a, "game:update", (d) => d.type === "narrative");
+    const i = a.inbox.findIndex((m) => m.data?.type === "rolls");
+    return { rolls: i >= 0 ? a.inbox.splice(i, 1)[0].data : null, narrative };
+  };
+
+  // Clamps: -50 is -10, and 5 items gained is 2
+  let r = await turn("I smite the idol");
+  assert.equal(r.narrative.characters[a.playerId].hp, 20, "-50 is capped at -10 (a fighter has 30)");
+  r = await turn("I hoard everything");
+  assert.equal(r.narrative.characters[a.playerId].inventory.length, 3 + 1 + 2, "5 items offered, 2 kept");
+
+  // A change for a teammate affects the teammate
+  r = await turn("I hurt my friend");
+  assert.equal(r.narrative.characters[b.playerId].hp, 27);
+  assert.equal(r.narrative.characters[a.playerId].hp, 10);
+  assert.equal((await stored(b.playerId)).hp, 27, "and it is saved");
+
+  // A roll arrives first, with the right numbers, and the narrate prompt carries it
+  a.inbox.length = 0;
+  a.emit("game:command", { command: "I push the heavy door" });
+  const rolled = await waitFor(a, "game:update", (d) => d.type === "rolls");
+  assert.ok(!a.inbox.some((m) => m.data?.type === "narrative"), "the roll is shown before the story");
+  assert.equal(rolled.rolls.length, 1);
+  assert.deepEqual(
+    { ...rolled.rolls[0], name: undefined },
+    { playerId: a.playerId, name: undefined, stat: "str", dc: 10, d20: 15, bonus: 3, total: 18, success: true, reason: "Testing", target: null, hit: false, crit: false, damage: 0, defeated: false }
+  );
+  assert.equal(rolled.rolls[0].name, (await stored(a.playerId)).name);
+  const story = await waitFor(a, "game:update", (d) => d.type === "narrative");
+  assert.deepEqual(story.rolls, rolled.rolls);
+  assert.match(lastPrompts.dm_turn, /STR check: 15 \+ 3 = 18 vs DC 10 → SUCCESS/);
+  // Every round costs 5 HP, so heal before the character drops to 0 and can't act
+  await redis.hSet(`game:${pair.sessionId}:characters`, a.playerId, JSON.stringify({ ...(await stored(a.playerId)), hp: 30 }));
+
+  // A hard action fails in the prompt: 15 + 1 vs DC 30
+  r = await turn("I do the impossible");
+  assert.equal(r.rolls.rolls[0].success, false);
+  assert.equal(r.rolls.rolls[0].dc, 30);
+  assert.match(lastPrompts.dm_turn, /DEX check: 15 \+ 1 = 16 vs DC 30 → FAILURE/);
+
+  // Nothing at stake: no roll
+  r = await turn("I look around");
+  assert.equal(r.rolls, null);
+  assert.deepEqual(r.narrative.rolls, []);
+  assert.match(lastPrompts.dm_turn, /no roll needed/);
+
+  // The next narrate prompt gets earlier rolls as a readable line, never as JSON
+  r = await turn("I wave");
+  assert.match(lastPrompts.dm_turn, /Rolls: \S.* DEX check: 15 \+ 1 = 16 vs DC 30 → FAILURE/);
+  assert.doesNotMatch(lastPrompts.dm_turn, /"d20"|\[\{/);
+
+  // Late joiners get the rolls in the history
+  const late = await connect();
+  const joined = await join(late, pair.sessionId);
+  const logged = joined.history.filter((h) => h.action === "rolls");
+  assert.ok(logged.length >= 5);
+  assert.equal(logged[0].playerId, "DM");
+  assert.equal(JSON.parse(logged[0].text)[0].d20, 15);
+  late.close();
+  // Leave the player list as it was: the next tests count players
+  for (let i = 0; i < 40 && (await redis.sCard(`game:${pair.sessionId}:players`)) !== 2; i++) await sleep(50);
 });
 
 test("a cut-off DM reply isn't shown as JSON, and player text can't fake a history line", async () => {
@@ -398,6 +796,452 @@ test("after a forced Redis reconnect whose resubscribe is refused, updates still
   a.inbox.length = 0;
   await redis.publish(`game:${pair.sessionId}:updates`, JSON.stringify({ type: "narrative", narrative: "after-resubscribe-probe" }));
   await waitFor(a, "game:update", (d) => d.narrative === "after-resubscribe-probe", 5000);
+});
+
+test("campaigns: pick one when creating, default to the first, refuse unknown ids", async () => {
+  const state = (id) => redis.hGetAll(`game:${id}:state`);
+  const chosen = await state((await createSession({ campaign: "sunken-bell" })).sessionId);
+  assert.equal(chosen.campaign, "sunken-bell");
+  assert.equal(chosen.quest_status, "active");
+  assert.equal(chosen.rounds, "0");
+  assert.equal(JSON.parse(chosen.suggestions).length, 3);
+  assert.equal((await state((await createSession()).sessionId)).campaign, "missing-merchant", "no body: the first campaign");
+  assert.equal((await state((await createSession({})).sessionId)).campaign, "missing-merchant", "no campaign: the first campaign");
+  for (const campaign of ["nope", 5, null, ["sunken-bell"], "__proto__"]) {
+    const res = await fetch(`${BASE}/api/game`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ campaign }) });
+    assert.equal(res.status, 400, JSON.stringify(campaign));
+    assert.match((await res.json()).message, /Unknown campaign/);
+  }
+  const { campaigns } = await (await fetch(`${BASE}/api/campaigns`)).json();
+  assert.deepEqual(campaigns.map((c) => c.id), ["missing-merchant", "sunken-bell", "ember-crown"]);
+  assert.deepEqual(Object.keys(campaigns[0]).sort(), ["goal", "id", "title"]);
+});
+
+test("a round streams: narrative_chunk text grows, is a prefix of the final narrative, and the final update follows", async () => {
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  s.inbox.length = 0;
+  s.emit("game:command", { command: "I stream a \"quoted\" tale" });
+  const final = await waitFor(s, "game:update", (d) => d.type === "narrative");
+  // waitFor removed only the final update, so every chunk sent before it is still in the inbox
+  const chunks = s.inbox.filter((m) => m.data?.type === "narrative_chunk").map((m) => m.data.text);
+  assert.ok(chunks.length >= 2, `expected several chunks, got ${chunks.length}`);
+  for (let i = 0; i < chunks.length; i++) {
+    assert.ok(final.narrative.startsWith(chunks[i]), "each chunk is a prefix of the final narrative");
+    if (i) assert.ok(chunks[i].length > chunks[i - 1].length, "the text grows");
+  }
+  assert.ok(chunks[0].length < final.narrative.length, "streaming started before the end");
+  await sleep(300);
+  assert.equal(s.inbox.filter((m) => m.data?.type === "narrative_chunk").length, chunks.length, "no chunk after the final narrative");
+  s.close();
+});
+
+test("suggestions arrive with the narrative, are clamped, stored, and sent on join; a new session has the campaign's", async () => {
+  await clearLimit("actions");
+  const fresh = await createSession({ campaign: "sunken-bell" });
+  const a = await connect();
+  const first = await join(a, fresh.sessionId);
+  assert.deepEqual(first.suggestions, ["Question the harbor warden", "Examine the abandoned boots", "Wait at the shore for the bell"]);
+  const turn = await say(a, "I look around");
+  assert.deepEqual(turn.suggestions, ["Search the room", "Talk to the stranger", "Check the door"]);
+  assert.deepEqual(JSON.parse(await redis.hGet(`game:${fresh.sessionId}:state`, "suggestions")), turn.suggestions);
+  const messy = await say(a, "I look suggest-mess");
+  assert.deepEqual(messy.suggestions, ["Look around", "x".repeat(60), "Fourth"], "one line, 60 chars, at most 3, empties dropped");
+  const b = await connect();
+  assert.deepEqual((await join(b, fresh.sessionId, undefined, { create: false })).suggestions, messy.suggestions);
+  a.close();
+  b.close();
+});
+
+test("a cut-off streamed reply ends in the fallback narrative, and keeps the old suggestions", async () => {
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const a = await connect();
+  const before = (await join(a, sessionId)).suggestions;
+  const cut = await say(a, "I ramble on");
+  assert.equal(cut.narrative, "The DM lost the thread there. Try that again.");
+  assert.equal(cut.suggestions, undefined);
+  assert.deepEqual(JSON.parse(await redis.hGet(`game:${sessionId}:state`, "suggestions")), before);
+  a.close();
+});
+
+test("the opening is the first event, joining shows the quest, characters start at the campaign start", async () => {
+  await clearLimit("actions");
+  const { sessionId } = await createSession({ campaign: "sunken-bell" });
+  const s = await connect();
+  const joined = await join(s, sessionId, undefined, { create: false });
+  assert.equal(joined.history[0].playerId, "DM");
+  assert.equal(joined.history[0].action, "narrative");
+  assert.match(joined.history[0].text, /Saltmere Docks/);
+  assert.deepEqual(joined.quest, { campaign: "sunken-bell", title: "The Sunken Bell", goal: "Silence the sunken bell of Saltmere.", status: "active", rounds: 0, summary: "" });
+  assert.equal((await createChar(s)).location, "Saltmere Docks");
+  const listed = (await (await fetch(`${BASE}/api/sessions`)).json()).sessions.find((x) => x.sessionId === sessionId);
+  assert.equal(listed.campaignTitle, "The Sunken Bell");
+  assert.equal(listed.questStatus, "active");
+  const details = (await (await fetch(`${BASE}/api/sessions/${sessionId}`)).json()).session;
+  assert.equal(details.campaignTitle, "The Sunken Bell");
+  assert.equal(details.questStatus, "active");
+  s.close();
+});
+
+// Runs one command and returns the narrative update
+const say = (socket, command) => {
+  socket.inbox.length = 0;
+  socket.emit("game:command", { command });
+  return waitFor(socket, "game:update", (d) => d.type === "narrative");
+};
+
+test("the quest can't be won before round 8; a won quest refuses commands and new characters", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const key = `game:${sessionId}:state`;
+  const s = await connect();
+  await join(s, sessionId);
+  const early = await say(s, "I complete the quest");
+  assert.equal(early.quest.status, "active", "the goal can't be reached this early");
+  assert.equal(early.quest.rounds, 1);
+  assert.match(lastPrompts.dm_turn, /This is round 1\. The goal can't be reached before round 8/);
+  assert.match(lastPrompts.dm_turn, /The quest: The Missing Merchant\. Goal: Find out what happened to Marcus/);
+  await redis.hSet(key, "rounds", "8");
+  // The fake DM declares the win, but the only roll failed (DC 30): the server refuses it
+  const failed = await say(s, "I complete the quest, though it is impossible");
+  assert.equal(failed.rolls[0].success, false);
+  assert.equal(failed.quest.status, "active", "a round where every roll failed can't end the quest");
+  const won = await say(s, "I complete the quest");
+  assert.equal(won.quest.status, "won");
+  assert.equal(won.quest.rounds, 10);
+  assert.match(lastPrompts.dm_turn, /This is round 10\. The goal can now be reached/, "from round 8 the DM is told it may end the story");
+  await waitFor(s, "game:update", (d) => d.type === "system" && /^Quest complete: Find out what happened/.test(d.text));
+  assert.equal(await redis.hGet(key, "quest_status"), "won");
+  const events = (await redis.xRange(`game:${sessionId}:events`, "-", "+")).map((e) => e.message.event);
+  assert.ok(events.some((e) => /Quest complete/.test(e)), "the win is logged");
+
+  const calls = chatCalls;
+  s.inbox.length = 0;
+  s.emit("game:command", { command: "I look around" });
+  assert.equal((await waitFor(s, "game:error")).code, "QUEST_OVER");
+  const late = await connect();
+  const joined = await join(late, sessionId, undefined, { create: false });
+  assert.equal(joined.quest.status, "won");
+  late.emit("game:create_character", { name: "Latecomer", cls: "mage" });
+  assert.equal((await waitFor(late, "game:error")).code, "QUEST_OVER");
+  assert.equal(chatCalls, calls, "no AI call after the quest is over");
+  const listed = (await (await fetch(`${BASE}/api/sessions`)).json()).sessions.find((x) => x.sessionId === sessionId);
+  assert.equal(listed.questStatus, "won");
+  s.close();
+  late.close();
+});
+
+test("a downed player can't act; the quest is lost when the whole party is down", async () => {
+  await clearLimit("commands");
+  const { sessionId } = await createSession();
+  const [a, b] = [await connect(), await connect()];
+  await join(a, sessionId);
+  await join(b, sessionId);
+  const setHp = async (id, hp) => {
+    const raw = JSON.parse(await redis.hGet(`game:${sessionId}:characters`, id));
+    await redis.hSet(`game:${sessionId}:characters`, id, JSON.stringify({ ...raw, hp }));
+  };
+  const calls = chatCalls;
+  await setHp(a.playerId, 0);
+  a.inbox.length = 0;
+  a.emit("game:command", { command: "I wave" });
+  assert.equal((await waitFor(a, "game:error")).code, "DOWNED");
+  assert.equal(chatCalls, calls, "refused before any AI call");
+
+  await setHp(a.playerId, 3);
+  const downed = await say(a, "I smite the idol");
+  assert.equal(downed.characters[a.playerId].hp, 0);
+  assert.equal(downed.quest.status, "active", "a teammate is still standing");
+  await say(b, "I wave");
+  assert.match(lastPrompts.dm_turn, /HP 0\/30 DOWN \(unconscious, can't act\)/);
+
+  await setHp(b.playerId, 3);
+  const fallen = await say(b, "I smite the idol");
+  assert.equal(fallen.quest.status, "lost");
+  await waitFor(b, "game:update", (d) => d.type === "system" && d.text === "The party has fallen. The quest is lost.");
+  b.inbox.length = 0;
+  b.emit("game:command", { command: "I wave" });
+  assert.equal((await waitFor(b, "game:error")).code, "QUEST_OVER");
+  a.close();
+  b.close();
+});
+
+test("enemies: an ambush creates clamped enemies, attacks lower their HP, and the DM sees the result", async () => {
+  await clearLimit("commands");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  const stored = async () => JSON.parse(await redis.get(`game:${sessionId}:scene`));
+  await patch(sessionId, s.playerId, { hp: 200, maxHp: 200 }); // the enemies hit back every round
+
+  const ambush = await say(s, "I walk into an ambush");
+  assert.deepEqual(ambush.scene.enemies.map((e) => [e.id, e.name, e.hp, e.maxHp]), [["E1", "Goblin", 8, 8], ["E2", "Ogre", 40, 40]], "99 HP is clamped to 40");
+  assert.deepEqual((await stored()).enemies, ambush.scene.enemies);
+  assert.ok((await redis.ttl(`game:${sessionId}:scene`)) > 0);
+  const late = await connect();
+  assert.deepEqual((await join(late, sessionId, undefined, { create: false })).scene.enemies, ambush.scene.enemies);
+  late.close();
+
+  await say(s, "I look around");
+  assert.match(lastPrompts.dm_checks, /E1 Goblin, 8\/8 HP/);
+  assert.match(lastPrompts.dm_turn, /E2 Ogre, 40\/40 HP/);
+
+  const hit = await say(s, "I attack the goblin");
+  const roll = hit.rolls[0];
+  assert.deepEqual(roll.target, { id: "E1", name: "Goblin" });
+  assert.ok(roll.hit && !roll.crit, "15 + 3 beats DC 10");
+  assert.ok(roll.damage >= 4 && roll.damage <= 11, "d8 + 3");
+  const goblin = hit.scene.enemies.find((e) => e.id === "E1");
+  if (roll.defeated) {
+    assert.ok(roll.damage >= 8 && !goblin, "a defeated enemy is removed");
+    assert.match(lastPrompts.dm_turn, /HIT for \d+ damage; Goblin is DEFEATED/);
+  } else {
+    assert.equal(goblin.hp, 8 - roll.damage);
+    assert.match(lastPrompts.dm_turn, /attacks Goblin \(E1\): 15 \+ 3 = 18 vs DC 10 → HIT for \d+ damage\n/);
+  }
+  assert.deepEqual((await stored()).enemies, hit.scene.enemies);
+  s.close();
+});
+
+test("enemies who flee leave the scene, and a win needs the scene clear", async () => {
+  await clearLimit("commands");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  await patch(sessionId, s.playerId, { hp: 200, maxHp: 200 }); // the enemies hit back every round
+  await say(s, "I walk into an ambush");
+  await redis.hSet(`game:${sessionId}:state`, "rounds", "8");
+  const blocked = await say(s, "I complete the quest");
+  assert.equal(blocked.quest.status, "active", "enemies are still alive");
+  assert.equal(blocked.scene.enemies.length, 2);
+  const fled = await say(s, "I watch them flee");
+  assert.deepEqual(fled.scene.enemies, []);
+  assert.deepEqual((await redis.get(`game:${sessionId}:scene`)), JSON.stringify({ enemies: [], nextId: 3 }));
+  const won = await say(s, "I complete the quest");
+  assert.equal(won.quest.status, "won");
+  s.close();
+});
+
+// Characters of a session as stored
+const stored = async (sessionId, id) => JSON.parse(await redis.hGet(`game:${sessionId}:characters`, id));
+const patch = async (sessionId, id, fields) =>
+  redis.hSet(`game:${sessionId}:characters`, id, JSON.stringify({ ...(await stored(sessionId, id)), ...fields }));
+// Sends a shop/item event and returns the next game:error code (or null if none comes)
+const refusal = async (socket, event, data) => {
+  socket.inbox.length = 0;
+  socket.emit(event, data);
+  for (let i = 0; i < 20; i++) {
+    const m = socket.inbox.find((x) => x.event === "game:error");
+    if (m) return m.data.code;
+    await sleep(50);
+  }
+  return null;
+};
+
+test("XP: only a successful check with DC 12 or more pays, 10 XP; a level-up grows max HP and is announced", async () => {
+  await clearLimit("commands");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  const id = s.playerId;
+  let r = await say(s, "I push the heavy door");
+  assert.equal(r.rolls[0].dc, 10);
+  assert.equal(r.characters[id].xp, 0, "an easy success pays nothing");
+  assert.deepEqual(r.levelUps, []);
+  r = await say(s, "I try something hard");
+  assert.equal(r.rolls[0].dc, 12);
+  assert.equal(r.characters[id].xp, 10);
+  assert.match(lastPrompts.dm_turn, /level 1 \(XP 0\/100\), gold 10/);
+
+  await patch(sessionId, id, { xp: 95 });
+  await patch(sessionId, id, { hp: 30 });
+  r = await say(s, "I try something hard again");
+  const me = r.characters[id];
+  assert.deepEqual([me.level, me.xp, me.maxHp, me.hp], [2, 105, 36, 31], "fighter: +6 max HP and +6 HP, after the fake DM's -5");
+  assert.deepEqual(r.levelUps, [{ playerId: id, name: me.name, level: 2 }]);
+  await waitFor(s, "game:update", (d) => d.type === "system" && d.text === `${me.name} reached level 2!`);
+  assert.deepEqual(await stored(sessionId, id), me);
+  s.close();
+});
+
+test("XP: a defeated enemy pays maxHp x 5 to every party member in the round, and loot gold is clamped to +30", async () => {
+  const { sessionId, a, b } = await duo();
+  await redis.set(`game:${sessionId}:scene`, JSON.stringify({ enemies: [{ id: "E1", name: "Rat", hp: 1, maxHp: 4 }], nextId: 2 }));
+  a.inbox.length = 0;
+  a.emit("game:command", { command: "I attack the rat" });
+  b.emit("game:command", { command: "I wave" });
+  const r = await waitFor(a, "game:update", (d) => d.type === "narrative");
+  assert.ok(r.rolls[0].defeated);
+  assert.deepEqual(r.scene.enemies, []);
+  assert.equal(r.characters[a.playerId].xp, 20, "4 HP x 5");
+  assert.equal(r.characters[b.playerId].xp, 20, "teammates share it");
+  assert.equal((await stored(sessionId, b.playerId)).xp, 20);
+
+  const loot = await say(a, "I loot the chest");
+  assert.equal(loot.characters[a.playerId].gold, 10 + 30);
+  a.close();
+  b.close();
+});
+
+test("shop: buying checks gold, the item and the fight; a purchase updates the party and logs a line", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  const joined = await join(s, sessionId);
+  const id = s.playerId;
+  assert.deepEqual(joined.shop.map((i) => [i.id, i.name, i.price]), [["potion", "Healing Potion", 15], ["torch", "Torch", 2], ["rope", "Rope", 5], ["antidote", "Antidote", 10]]);
+
+  assert.equal(await refusal(s, "game:buy", { itemId: "potion" }), "NOT_ENOUGH_GOLD");
+  assert.equal(await refusal(s, "game:buy", { itemId: "sword" }), "ITEM_UNKNOWN");
+  assert.equal(await refusal(s, "game:buy", { itemId: { price: 0 } }), "ITEM_UNKNOWN");
+  assert.equal(await refusal(s, "game:use_item", { item: "Sword" }), "ITEM_UNKNOWN");
+  assert.equal((await stored(sessionId, id)).gold, 10, "refusals change nothing");
+
+  await patch(sessionId, id, { gold: 50 });
+  s.inbox.length = 0;
+  s.emit("game:buy", { itemId: "potion" });
+  const party = await waitFor(s, "game:update", (d) => d.type === "party");
+  assert.equal(party.characters[id].gold, 35);
+  assert.equal(party.characters[id].inventory.filter((i) => i === "Healing Potion").length, 2);
+  const line = await waitFor(s, "game:update", (d) => d.type === "system" && /buys Healing Potion for 15 gold\.$/.test(d.text));
+  assert.ok(line.text.startsWith(party.characters[id].name));
+  const events = (await redis.xRange(`game:${sessionId}:events`, "-", "+")).map((e) => e.message.event);
+  assert.ok(events.some((e) => /buys Healing Potion for 15 gold/.test(e)), "the purchase is logged");
+  assert.deepEqual(await stored(sessionId, id), party.characters[id]);
+  assert.ok((await redis.ttl(`game:${sessionId}:characters`)) > 0);
+
+  await patch(sessionId, id, { inventory: Array(30).fill("x") });
+  assert.equal(await refusal(s, "game:buy", { itemId: "rope" }), "INVENTORY_FULL");
+  await patch(sessionId, id, { inventory: ["Healing Potion"], hp: 0 });
+  assert.equal(await refusal(s, "game:buy", { itemId: "rope" }), "DOWNED");
+  await patch(sessionId, id, { hp: 20 });
+  await redis.set(`game:${sessionId}:scene`, JSON.stringify({ enemies: [{ id: "E1", name: "Rat", hp: 4, maxHp: 4 }], nextId: 2 }));
+  assert.equal(await refusal(s, "game:buy", { itemId: "rope" }), "SHOP_CLOSED");
+  assert.equal((await stored(sessionId, id)).gold, 35, "nothing was charged");
+  s.close();
+});
+
+test("shop: buying and drinking are refused while the round resolves and after the quest ends, and are rate limited", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  await patch(sessionId, s.playerId, { hp: 10 });
+  s.emit("game:command", { command: "I wave" });
+  await waitFor(s, "game:update", (d) => d.type === "round" && d.resolving);
+  assert.equal(await refusal(s, "game:buy", { itemId: "torch" }), "ROUND_RESOLVING");
+  assert.equal(await refusal(s, "game:use_item", { item: "Healing Potion" }), "ROUND_RESOLVING");
+  await waitFor(s, "game:update", (d) => d.type === "narrative");
+  await redis.hSet(`game:${sessionId}:state`, "quest_status", "won");
+  assert.equal(await refusal(s, "game:buy", { itemId: "torch" }), "QUEST_OVER");
+
+  await clearLimit("actions");
+  let limited = false;
+  for (let i = 0; i < 32 && !limited; i++) limited = (await refusal(s, "game:buy", { itemId: "torch" })) === "RATE_LIMITED";
+  assert.ok(limited, "a per-IP budget applies");
+  await clearLimit("actions");
+  s.close();
+});
+
+test("potion: drinking heals 10 and uses one potion; refused at full HP, when down, or without one", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  const id = s.playerId;
+  assert.equal(await refusal(s, "game:use_item", { item: "Healing Potion" }), "FULL_HP");
+  await patch(sessionId, id, { hp: 15 });
+  s.inbox.length = 0;
+  s.emit("game:use_item", { item: "Healing Potion" });
+  const party = await waitFor(s, "game:update", (d) => d.type === "party");
+  assert.equal(party.characters[id].hp, 25);
+  assert.deepEqual(party.characters[id].inventory, ["Longsword", "Shield"]);
+  await waitFor(s, "game:update", (d) => d.type === "system" && /drinks a Healing Potion \(\+10 HP\)\.$/.test(d.text));
+  assert.equal(await refusal(s, "game:use_item", { item: "Healing Potion" }), "NO_POTION");
+  await patch(sessionId, id, { hp: 0, inventory: ["Healing Potion"] });
+  assert.equal(await refusal(s, "game:use_item", { item: "Healing Potion" }), "DOWNED");
+  assert.equal((await stored(sessionId, id)).inventory.length, 1, "a downed player keeps the potion");
+  s.close();
+});
+
+const setScene = (sessionId, enemies) =>
+  redis.set(`game:${sessionId}:scene`, JSON.stringify({ enemies: enemies.map(([name, hp], i) => ({ id: `E${i + 1}`, name, hp, maxHp: hp })), nextId: enemies.length + 1 }));
+
+test("enemy attacks: the server rolls them, applies the damage, then the DM's change; the prompt and late joiners see them", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  const { sessionId } = await createSession();
+  const s = await connect();
+  await join(s, sessionId);
+  const me = s.playerId;
+  const name = (await stored(sessionId, me)).name;
+  await setScene(sessionId, [["Goblin", 20]]); // +4 to hit, d6 damage; a fighter's defense is 11
+  s.inbox.length = 0;
+  s.emit("game:command", { command: "I wave" });
+  const rolls = await waitFor(s, "game:update", (d) => d.type === "rolls");
+  const [atk] = rolls.enemyAttacks;
+  assert.deepEqual([atk.enemyId, atk.enemyName, atk.targetId, atk.targetName, atk.d20, atk.bonus, atk.total, atk.defense, atk.hit, atk.crit, atk.downed], ["E1", "Goblin", me, name, 15, 4, 19, 11, true, false, false]);
+  assert.ok(atk.damage >= 1 && atk.damage <= 6, "d6");
+  const narrative = await waitFor(s, "game:update", (d) => d.type === "narrative");
+  assert.equal(narrative.enemyAttacks[0].damage, atk.damage);
+  assert.equal(narrative.characters[me].hp, 30 - atk.damage - 5, "enemy damage, then the fake DM's -5");
+  assert.equal((await stored(sessionId, me)).hp, 30 - atk.damage - 5);
+  assert.match(lastPrompts.dm_turn, new RegExp(`Enemy attacks this round \\(decided by the server, final; show each one exactly\\):\\n- Goblin \\(E1\\) attacks ${name}: 15 \\+ 4 = 19 vs defense 11 → HIT for ${atk.damage} damage; ${name} now ${30 - atk.damage}/30`));
+  assert.match(lastPrompts.dm_turn, /do NOT report hp_change for them/i);
+  assert.doesNotMatch(lastPrompts.dm_turn, /may hurt party members through hp_change/);
+
+  const late = await connect();
+  const joined = await join(late, sessionId, undefined, { create: false });
+  const logged = joined.history.find((h) => h.action === "enemy_attacks");
+  assert.equal(JSON.parse(logged.text)[0].damage, atk.damage);
+  await clearLimit("commands");
+  await say(s, "I wave again");
+  assert.match(lastPrompts.dm_turn, /Enemy attacks: Goblin \(E1\) attacks .* → HIT for \d+ damage\n/, "history renders them in words");
+  assert.doesNotMatch(lastPrompts.dm_turn, /"enemyId"/);
+  late.close();
+  s.close();
+});
+
+test("enemy attacks: with two players and two enemies each enemy takes the next target; a downed last player loses the quest", async () => {
+  const { sessionId, a, b } = await duo();
+  await setScene(sessionId, [["Goblin", 8], ["Orc", 20]]);
+  a.inbox.length = 0;
+  a.emit("game:command", { command: "I wave" });
+  b.emit("game:command", { command: "I cheer" });
+  const rolls = await waitFor(a, "game:update", (d) => d.type === "rolls");
+  assert.deepEqual(rolls.enemyAttacks.map((x) => [x.enemyId, x.targetId]), [["E1", a.playerId], ["E2", b.playerId]]);
+  await waitFor(a, "game:update", (d) => d.type === "narrative");
+
+  await clearLimit("commands");
+  await patch(sessionId, a.playerId, { hp: 1 });
+  await patch(sessionId, b.playerId, { hp: 0 });
+  const fallen = await say(a, "I wave");
+  assert.equal(fallen.enemyAttacks.length, 1, "the second enemy has no one left to attack");
+  assert.ok(fallen.enemyAttacks[0].downed && fallen.enemyAttacks[0].targetId === a.playerId);
+  assert.equal(fallen.characters[a.playerId].hp, 0);
+  assert.equal(fallen.quest.status, "lost", "enemy damage alone ended it");
+  a.close();
+  b.close();
+});
+
+test("lore only reaches the Missing Merchant's prompts", async () => {
+  await clearLimit("commands");
+  await clearLimit("actions");
+  for (const [campaign, expected] of [["sunken-bell", false], ["missing-merchant", true]]) {
+    const { sessionId } = await createSession({ campaign });
+    const s = await connect();
+    await join(s, sessionId);
+    await say(s, "I ask about the forest");
+    assert.equal(lastPrompts.dm_turn.includes("RELEVANT WORLD KNOWLEDGE"), expected, campaign);
+    s.close();
+  }
 });
 
 test("each IP is capped at 20 sockets", async () => {
