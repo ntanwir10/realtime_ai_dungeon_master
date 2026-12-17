@@ -43,7 +43,7 @@ export const generalLimiter = createRateLimiter(
 
 export const sessionCreationLimiter = createRateLimiter(
   5 * 60 * 1000, // 5 minutes
-  Number(process.env.SESSION_CREATE_LIMIT) || 5, // session creations per 5 minutes
+  Math.floor(Number(process.env.SESSION_CREATE_LIMIT)) > 0 ? Math.floor(Number(process.env.SESSION_CREATE_LIMIT)) : 5, // session creations per 5 minutes
   "Too many session creation attempts. Please wait before creating another session."
 );
 

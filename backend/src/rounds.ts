@@ -11,7 +11,18 @@ const resolving = new Set<string>();
 // Players who acted in the session's previous round; no entry means everyone counts as active
 const active = new Map<string, Set<string>>();
 
-export const isResolving = (sessionId: string) => resolving.has(sessionId);
+// Item purchases and potions in flight: a round waits for them, so it never snapshots a character they are about to write
+const itemOps = new Map<string, Promise<unknown>>();
+
+// Runs an item operation one at a time per session; null while a round is resolving
+export function withItemLock<T>(sessionId: string, op: () => Promise<T>): Promise<T> | null {
+  if (resolving.has(sessionId)) return null;
+  const run = (itemOps.get(sessionId) ?? Promise.resolve()).catch(() => {}).then(op);
+  itemOps.set(sessionId, run);
+  const done = () => itemOps.get(sessionId) === run && itemOps.delete(sessionId);
+  run.then(done, done);
+  return run;
+}
 
 // Background work must never reject: server.ts exits on unhandled rejections
 const logged = (what: string) => (error: unknown) => console.error(`❌ Round ${what} failed:`, error);
@@ -46,14 +57,17 @@ async function resolve(sessionId: string) {
   pending.delete(sessionId);
   clearTimeout(round.timer);
   resolving.add(sessionId);
+  await itemOps.get(sessionId)?.catch(() => {});
   const actions = [...round.actions].map(([playerId, text]) => ({ playerId, text }));
   try {
-    await publishStatus(sessionId);
-    await resolveRound(sessionId, actions);
+    // Best effort: a failed status publish must not skip the round
+    await publishStatus(sessionId).catch(logged("status"));
+    await resolveRound(sessionId, actions, { deferLoss: () => defeatChecks.has(sessionId) || defeatDue.has(sessionId) });
   } catch (error) {
     logged("resolution")(error);
   } finally {
     resolving.delete(sessionId);
+    if (defeatDue.delete(sessionId)) loseIfPartyFallen(sessionId).catch(logged("defeat check"));
     active.set(sessionId, new Set(actions.map((a) => a.playerId)));
     // Actions sent while resolving form the next round; if none, tell clients this one is over
     (pending.has(sessionId) ? maybeResolve(sessionId) : publishStatus(sessionId)).catch(logged("follow-up"));
@@ -92,16 +106,19 @@ export async function markActive(sessionId: string, playerId: string) {
 // last departure, and a player back by then (present again) keeps the quest alive (operator config)
 const DEFEAT_GRACE_MS = Number(process.env.DEFEAT_GRACE_MS) || 30000;
 const defeatChecks = new Map<string, NodeJS.Timeout>();
+// Grace periods that ended mid-round: checked when the round does
+const defeatDue = new Set<string>();
 
 // Someone leaving may have been the last player a round waited on, or the last one standing
 export async function onPresenceChange(sessionId: string) {
   clearTimeout(defeatChecks.get(sessionId));
+  defeatDue.delete(sessionId); // a newer departure gets its own grace period: drop a check left due mid-round
   defeatChecks.set(
     sessionId,
     setTimeout(() => {
       defeatChecks.delete(sessionId);
-      // A round in progress checks defeat itself when it ends
-      if (!resolving.has(sessionId)) loseIfPartyFallen(sessionId).catch(logged("defeat check"));
+      if (resolving.has(sessionId)) defeatDue.add(sessionId);
+      else loseIfPartyFallen(sessionId).catch(logged("defeat check"));
     }, DEFEAT_GRACE_MS)
   );
   await maybeResolve(sessionId);
@@ -113,4 +130,5 @@ export function clearRound(sessionId: string) {
   active.delete(sessionId);
   clearTimeout(defeatChecks.get(sessionId));
   defeatChecks.delete(sessionId);
+  defeatDue.delete(sessionId);
 }
